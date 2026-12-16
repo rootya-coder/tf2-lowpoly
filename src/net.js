@@ -1,0 +1,475 @@
+// Serverless online rooms over public MQTT-over-WebSocket relays.
+//
+// Static hosting (GitHub Pages) has no backend, so the host browser creates the
+// room and talks to clients through a public MQTT broker. The host is
+// authoritative for bots, flags, buildings and the match clock. Clients send
+// their own movement/weapon state and requests to the host; the host sends world
+// snapshots and targeted replies.
+//
+// Public brokers come and go. A host probes every configured relay with a real
+// echo round-trip (connect + subscribe + publish + receive) and picks the first
+// one that works. The selected relay's one-letter key is the first character of
+// the room code, so joiners connect straight to the same broker.
+//
+// This is deliberately trust-based — it is a fan project, not a competitive
+// anti-cheat service. Do not send secrets through a room.
+
+import mqtt from 'mqtt';
+
+const TOPIC_ROOT = 'tf2lowpoly/v1/';
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const CODE_LENGTH = 5;
+const PROBE_COUNT = 4;
+const PROBE_SPACING_MS = 100;
+const HOST_PROBE_TIMEOUT_MS = 7500;
+const CLIENT_TIMEOUT_MS = 14000;
+
+const DEFAULT_RELAYS = [
+  { key: 'E', name: 'EMQX', url: 'wss://broker.emqx.io:8084/mqtt' },
+  { key: 'H', name: 'HiveMQ', url: 'wss://broker.hivemq.com:8884/mqtt' },
+  { key: 'M', name: 'Mosquitto', url: 'wss://test.mosquitto.org:8081/mqtt' },
+  { key: 'T', name: 'Eclipse', url: 'wss://mqtt.eclipseprojects.io/mqtt' },
+];
+
+function randomId(length = 14) {
+  const bytes = new Uint8Array(length);
+  try {
+    crypto.getRandomValues(bytes);
+  } catch {
+    for (let i = 0; i < length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  let out = '';
+  for (let i = 0; i < length; i++) out += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
+  return out;
+}
+
+export function generateRoomCode(length = CODE_LENGTH - 1) {
+  return randomId(length).toUpperCase();
+}
+
+export function normalizeRoomCode(code) {
+  return String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, CODE_LENGTH);
+}
+
+function parseJson(payload) {
+  try {
+    const data = JSON.parse(payload.toString());
+    return data && typeof data === 'object' ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+export class Network {
+  // Replaceable for local/dev relays (the test suite points this at a local WS
+  // MQTT broker; production uses the public relays above).
+  static relays = DEFAULT_RELAYS;
+
+  constructor({ mode = 'host', roomCode, name = '', cls = '', team = '' } = {}) {
+    this.mode = mode;
+    this.relays = (Network.relays && Network.relays.length ? Network.relays : DEFAULT_RELAYS).slice();
+    this.roomCode = mode === 'host' ? '' : normalizeRoomCode(roomCode);
+    this.codeSuffix = randomId(CODE_LENGTH - 1).toUpperCase();
+    this.selfId = `${mode === 'host' ? 'h' : 'c'}_${randomId(12)}`;
+    this.base = '';
+    this.relay = null;
+    this.client = null;
+    this.connected = false;
+    this.connecting = false;
+    this.closed = false;
+    this.joined = mode === 'host';
+    this.lastWorld = null;
+    this.lastError = '';
+
+    this.onClientMessage = null;
+    this.onWorld = null;
+    this.onDirect = null;
+    this.onFx = null;
+    this.onStatus = null;
+    this._connectResolve = null;
+    this._connectReject = null;
+    this._connectTimer = null;
+    this._connectFinished = false;
+  }
+
+  connect() {
+    if (this.client || this.connecting || this.closed) {
+      return Promise.reject(new Error('Соединение уже создано'));
+    }
+    this.connecting = true;
+    return new Promise((resolve, reject) => {
+      this._connectResolve = resolve;
+      this._connectReject = reject;
+      this._connectFinished = false;
+      if (this.mode === 'host') this._connectHost();
+      else this._connectClient();
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Host: probe relays in parallel and keep the first one that echoes our test
+  // packets back through the broker.
+  // ---------------------------------------------------------------------------
+
+  _connectHost() {
+    const relays = this.relays;
+    if (!relays.length) {
+      this._failConnect(new Error('Нет доступных relay для создания комнаты.'));
+      return;
+    }
+    const state = { aborted: false, chosen: null, cancels: [] };
+    const attempts = relays.map((relay) => this._probeRelay(relay, state));
+    Promise.any(attempts).then((result) => {
+      for (const cancel of state.cancels) {
+        try { cancel(); } catch { /* ignore */ }
+      }
+      this._acceptHost(result);
+    }).catch(() => {
+      state.aborted = true;
+      this._failConnect(new Error(
+        'Не удалось подключиться к публичным MQTT-relay (EMQX, HiveMQ, Mosquitto, Eclipse). ' +
+        'Проверьте интернет или попробуйте позже.',
+      ));
+    });
+  }
+
+  _probeRelay(relay, state) {
+    return new Promise((resolve, reject) => {
+      if (state.aborted || state.chosen || this.closed) {
+        reject(new Error('probe cancelled'));
+        return;
+      }
+      const code = `${relay.key}${this.codeSuffix}`;
+      const base = `${TOPIC_ROOT}${code}`;
+      const probeTopic = `${base}/probe`;
+      const marker = `probe-${randomId(8)}-`;
+      let client = null;
+      let done = false;
+      let failsafe = null;
+      let sendTimer = null;
+      let reconnectTimer = null;
+      let sent = 0;
+      let received = 0;
+
+      const cleanup = () => {
+        if (failsafe) { clearTimeout(failsafe); failsafe = null; }
+        if (sendTimer) { clearInterval(sendTimer); sendTimer = null; }
+        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+        if (client) {
+          client.removeListener('message', onProbeMessage);
+          client.removeListener('connect', onProbeConnect);
+          client.removeListener('error', onProbeError);
+          client.removeListener('close', onProbeClose);
+          client.removeListener('offline', onProbeClose);
+        }
+      };
+      const fail = (err) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        if (client) {
+          client.on('error', () => {});
+          try { client.end(true); } catch { /* ignore */ }
+        }
+        reject(err instanceof Error ? err : new Error(String(err)));
+      };
+      const succeed = () => {
+        if (done) return;
+        if (state.chosen || state.aborted || this.closed) {
+          fail(new Error('probe superseded'));
+          return;
+        }
+        done = true;
+        cleanup();
+        // Keep the MQTT connection alive and hand it to the host network.
+        state.chosen = { client, relay, code, base };
+        resolve(state.chosen);
+      };
+      function onProbeMessage(topic, payload) {
+        if (done || topic !== probeTopic) return;
+        if (payload.toString().startsWith(marker)) {
+          received++;
+          if (received >= PROBE_COUNT) succeed();
+        }
+      }
+      function onProbeError(err) {
+        if (!done) fail(new Error(err?.message || 'relay error'));
+      }
+      function onProbeClose() {
+        if (!done) fail(new Error('relay closed the connection'));
+      }
+      function onProbeConnect() {
+        if (done) return;
+        client.subscribe([probeTopic, `${base}/client`, `${base}/fx`], { qos: 0 }, (err) => {
+          if (done) return;
+          if (err) { fail(err); return; }
+          // Give the broker a moment to finish installing subscriptions.
+          sendTimer = setInterval(() => {
+            if (done) return;
+            if (sent >= PROBE_COUNT) {
+              clearInterval(sendTimer);
+              sendTimer = null;
+              return;
+            }
+            sent++;
+            client.publish(probeTopic, `${marker}${sent}`, { qos: 0 });
+          }, PROBE_SPACING_MS);
+        });
+      }
+
+      try {
+        client = mqtt.connect(relay.url, {
+          clientId: `tf2lp_${randomId(12)}`,
+          clean: true,
+          connectTimeout: 5000,
+          reconnectPeriod: 2000,
+          resubscribe: true,
+          keepalive: 25,
+          protocolVersion: 4,
+        });
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      state.cancels.push(() => fail(new Error('probe cancelled')));
+      client.on('message', onProbeMessage);
+      client.on('connect', onProbeConnect);
+      client.on('error', onProbeError);
+      client.on('close', onProbeClose);
+      client.on('offline', onProbeClose);
+      failsafe = setTimeout(() => fail(new Error('relay probe timed out')), HOST_PROBE_TIMEOUT_MS);
+    });
+  }
+
+  _acceptHost(result) {
+    const { client, relay, code, base } = result;
+    this.client = client;
+    this.relay = relay;
+    this.roomCode = code;
+    this.base = base;
+    this.connected = true;
+    this.connecting = false;
+    this.joined = true;
+    this._installClientListeners(client, true);
+    this._finishConnect();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Client: connect to the relay named by the first character of the room code,
+  // subscribe to the room, and wait for the host's first world snapshot.
+  // ---------------------------------------------------------------------------
+
+  _connectClient() {
+    if (this.roomCode.length < CODE_LENGTH) {
+      this._failConnect(new Error('Введите пятизначный код комнаты.'));
+      return;
+    }
+    const relay = this.relays.find((r) => r.key === this.roomCode[0]);
+    if (!relay) {
+      this._failConnect(new Error(
+        'Не удалось определить relay по коду комнаты. Проверьте код — он начинается с буквы E, H, M или T.',
+      ));
+      return;
+    }
+    this.relay = relay;
+    this.base = `${TOPIC_ROOT}${this.roomCode}`;
+    const base = this.base;
+    let client;
+    try {
+      client = mqtt.connect(relay.url, {
+        clientId: `tf2lp_${randomId(12)}`,
+        clean: true,
+        connectTimeout: 6000,
+        reconnectPeriod: 2500,
+        resubscribe: true,
+        keepalive: 25,
+        protocolVersion: 4,
+      });
+    } catch (err) {
+      this._failConnect(err);
+      return;
+    }
+    this.client = client;
+    this._connectTimer = setTimeout(() => {
+      if (this._connectFinished) return;
+      this._failConnect(new Error(
+        'Комната не найдена или хост не отвечает. Проверьте код и попробуйте ещё раз.',
+      ));
+    }, CLIENT_TIMEOUT_MS);
+
+    const onMessage = (topic, payload) => {
+      if (this._connectFinished) return;
+      if (topic === `${base}/world`) {
+        const data = parseJson(payload);
+        if (!data || data.type !== 'world') return;
+        this.connecting = false;
+        this.connected = true;
+        this.joined = true;
+        this.lastWorld = data;
+        if (this._connectTimer) { clearTimeout(this._connectTimer); this._connectTimer = null; }
+        client.removeListener('message', onMessage);
+        this._installClientListeners(client, false);
+        this.onWorld?.(data);
+        this._finishConnect();
+      }
+    };
+    this._clientBootstrap = {
+      client,
+      connect: () => {
+        if (this._connectFinished) return;
+        client.subscribe([`${base}/world`, `${base}/direct`, `${base}/fx`], { qos: 0 }, (err) => {
+          if (err && !this._connectFinished) {
+            this.lastError = err.message;
+          }
+        });
+      },
+      error: (err) => {
+        this.lastError = err?.message || 'relay error';
+      },
+    };
+    client.on('connect', this._clientBootstrap.connect);
+    client.on('error', this._clientBootstrap.error);
+    client.on('message', onMessage);
+    // A stale 'close' before the room is joined shouldn't end the attempt:
+    // mqtt.js will keep reconnecting until the connect timer fires.
+  }
+
+  _installClientListeners(client, host) {
+    if (this._clientBootstrap) {
+      const b = this._clientBootstrap;
+      client.removeListener('connect', b.connect);
+      client.removeListener('error', b.error);
+      this._clientBootstrap = null;
+    }
+    client.on('message', (topic, payload) => {
+      if (this.closed) return;
+      this._handleMessage(topic, payload);
+    });
+    client.on('connect', () => {
+      if (this.closed) return;
+      this.connected = true;
+      this.onStatus?.('connected');
+    });
+    client.on('reconnect', () => {
+      this.onStatus?.('reconnecting');
+    });
+    client.on('offline', () => {
+      this.connected = false;
+      if (!this.closed) this.onStatus?.('disconnected');
+    });
+    client.on('close', () => {
+      this.connected = false;
+      if (!this.closed) {
+        if (host) this.onStatus?.('closed');
+        else this.onStatus?.('closed');
+      }
+    });
+    client.on('error', (err) => {
+      this.lastError = err?.message || 'relay error';
+    });
+  }
+
+  _handleMessage(topic, payload) {
+    if (this.closed) return;
+    const data = parseJson(payload);
+    if (!data) return;
+    const base = this.base;
+    if (topic === `${base}/world`) {
+      if (data.type === 'end') {
+        this.lastWorld = null;
+        this.onStatus?.('host-ended');
+        return;
+      }
+      if (data.type !== 'world') return;
+      this.lastWorld = data;
+      this.onWorld?.(data);
+      return;
+    }
+    if (topic === `${base}/direct`) {
+      if (data.to && data.to !== this.selfId) return;
+      this.onDirect?.(data);
+      return;
+    }
+    if (topic === `${base}/client`) {
+      if (this.mode !== 'host') return;
+      this.onClientMessage?.(data);
+      return;
+    }
+    if (topic === `${base}/fx`) {
+      if (data.from === this.selfId) return;
+      this.onFx?.(data);
+    }
+  }
+
+  _finishConnect() {
+    if (this._connectFinished || !this._connectResolve) return;
+    this._connectFinished = true;
+    if (this._connectTimer) { clearTimeout(this._connectTimer); this._connectTimer = null; }
+    const resolve = this._connectResolve;
+    this._connectResolve = null;
+    this._connectReject = null;
+    resolve(this);
+  }
+
+  _failConnect(err) {
+    if (this._connectFinished && !this._connectReject) {
+      return;
+    }
+    this._connectFinished = true;
+    this.connecting = false;
+    this.connected = false;
+    if (this._connectTimer) { clearTimeout(this._connectTimer); this._connectTimer = null; }
+    if (this.client) {
+      this.client.on('error', () => {});
+      try { this.client.end(true); } catch { /* ignore */ }
+      this.client = null;
+    }
+    const reject = this._connectReject;
+    this._connectResolve = null;
+    this._connectReject = null;
+    if (reject) reject(err instanceof Error ? err : new Error(String(err)));
+  }
+
+  sendClient(payload) {
+    if (this.mode !== 'client' || !this.client || !this.connected) return;
+    this.client.publish(`${this.base}/client`, JSON.stringify({ ...payload, from: this.selfId }), { qos: 0 });
+  }
+
+  sendWorld(payload) {
+    if (this.mode !== 'host' || !this.client || !this.connected) return;
+    this.client.publish(`${this.base}/world`, JSON.stringify(payload), { qos: 0 });
+  }
+
+  sendDirect(to, payload) {
+    if (this.mode !== 'host' || !this.client || !this.connected) return;
+    this.client.publish(`${this.base}/direct`, JSON.stringify({ ...payload, to }), { qos: 0 });
+  }
+
+  sendFx(payload) {
+    if (!this.client || !this.connected) return;
+    this.client.publish(`${this.base}/fx`, JSON.stringify({ ...payload, from: this.selfId }), { qos: 0 });
+  }
+
+  close({ announce = false } = {}) {
+    if (this.closed) return;
+    const client = this.client;
+    this.closed = true;
+    this.connected = false;
+    this.connecting = false;
+    this.client = null;
+    if (this._connectTimer) { clearTimeout(this._connectTimer); this._connectTimer = null; }
+    this._connectResolve = null;
+    this._connectReject = null;
+    if (!client) return;
+    if (announce && this.mode === 'host' && this.base) {
+      try {
+        client.publish(`${this.base}/world`, JSON.stringify({ type: 'end' }), { qos: 0 });
+      } catch { /* ignore */ }
+      setTimeout(() => {
+        try { client.end(true); } catch { /* ignore */ }
+      }, 220);
+      return;
+    }
+    try { client.end(true); } catch { /* ignore */ }
+  }
+}

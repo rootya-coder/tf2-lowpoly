@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#171512">
+  <meta name="description" content="Team Fortress 2: Low Poly — фанатский браузерный шутер. Оригинальная карта в духе Two Forts, все девять классов, боты и сетевые комнаты.">
+  <title>TF2 Low Poly — Два форта</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath fill='%23b84a3d' d='M4 14 32 2l28 12v28L32 62 4 50z'/%3E%3Cpath fill='%23f0e4cd' d='m32 14 13 7v12L32 45l-13-12V21z'/%3E%3Cpath fill='%233d74b0' d='M32 20v19l9-9V25z'/%3E%3C/svg%3E">
+</head>
+<body>
+  <noscript><div style="position:fixed;inset:0;z-index:999;display:grid;place-items:center;padding:24px;background:#171512;color:#efe4ce;font:20px/1.5 sans-serif;text-align:center">Для игры включите JavaScript и обновите страницу.</div></noscript>
+  <canvas id="viewport" aria-label="Игровое поле"></canvas>
+
+  <!-- Boot screen: displayed before the 3D world is built. -->
+  <div id="boot" class="boot">
+    <div class="boot__mark" aria-hidden="true">
+      <span></span><span></span><span></span>
+    </div>
+    <p class="boot__eyebrow">LOW POLY FAN PROJECT</p>
+    <h1>TF2<span>LOW POLY</span></h1>
+    <p class="boot__status" id="boot-status">Собираем два форта…</p>
+    <div class="boot__bar"><i id="boot-bar"></i></div>
+  </div>
+
+  <div id="ui">
+    <!-- ================================================================ LANDING -->
+    <section id="landing" class="landing hidden" aria-label="Главное меню">
+      <div class="landing__glow" aria-hidden="true"></div>
+      <header class="landing__header">
+        <div class="wordmark" aria-label="Team Fortress 2 Low Poly">
+          <div class="wordmark__tf">TF2</div>
+          <div class="wordmark__sub">LOW<span>POLY</span></div>
+        </div>
+        <div class="landing__meta">
+          <span><i class="dot dot--red"></i> RED</span>
+          <span><i class="dot dot--blue"></i> BLU</span>
+          <span class="landing__meta-sep">/</span>
+          <span>2FORT‑STYLE</span>
+        </div>
+      </header>
+
+      <main class="landing__main">
+        <section class="start-panel">
+          <p class="eyebrow"><span>01</span> СТАРТ</p>
+          <h1 class="hero-title">Два форта.<br>Девять классов.<br><em>Один мост.</em></h1>
+          <p class="hero-lede">Низкополигональный шутер по мотивам Team Fortress 2. Без установки, без аккаунта, без загрузок. Введите ник, выберите класс — и в бой.</p>
+
+          <div class="form-row">
+            <label for="nickname">Ваш ник</label>
+            <div class="nick-wrap">
+              <input id="nickname" type="text" maxlength="20" autocomplete="off" spellcheck="false" placeholder="Например, Ржавый Болт" aria-describedby="nick-error">
+              <button id="random-nick" class="icon-btn" type="button" title="Случайный ник" aria-label="Случайный ник">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h3l2-2h6l2 2h3v10h-3l-2 2H9l-2-2H4z"/><circle cx="9" cy="12" r="1.2"/><circle cx="15" cy="12" r="1.2"/><path d="M9 15h6"/></svg>
+              </button>
+            </div>
+            <p class="field-error" id="nick-error" role="alert"></p>
+          </div>
+
+          <div class="form-row">
+            <span class="label">Команда</span>
+            <div class="team-toggle" id="team-toggle" role="group" aria-label="Команда">
+              <button type="button" data-team="blue" class="team-btn team-btn--blue is-active"><i></i> Синие</button>
+              <button type="button" data-team="red" class="team-btn team-btn--red"><i></i> Красные</button>
+            </div>
+          </div>
+
+          <div class="cta-row">
+            <button id="play-offline" class="btn btn--primary btn--big" type="button">
+              <span class="btn__kicker">БЫСТРАЯ ИГРА</span>
+              <span class="btn__label">В БОЙ <small>с ботами</small></span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 4 13 8-13 8z"/></svg>
+            </button>
+            <button id="open-online" class="btn btn--ghost btn--online" type="button">
+              <span class="btn__kicker">ОНЛАЙН</span>
+              <span class="btn__label">СЕТЕВАЯ ИГРА</span>
+              <span class="btn__badge">MQTT‑RELAY</span>
+            </button>
+          </div>
+
+          <div class="controls-line">
+            <span><kbd>WASD</kbd> движение</span>
+            <span><kbd>Мышь</kbd> обзор</span>
+            <span><kbd>ЛКМ</kbd> огонь</span>
+            <span><kbd>ПКМ</kbd> способность</span>
+            <span><kbd>B</kbd> постройки / маскировка</span>
+            <span><kbd>R</kbd> перезарядка</span>
+          </div>
+          <button id="open-settings-landing" class="text-btn" type="button">Настройки управления</button>
+          <p class="touch-note">Играйте на компьютере: нужны клавиатура и мышь.</p>
+        </section>
+
+        <section class="class-panel" aria-label="Выбор класса">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow"><span>02</span> СОСТАВ</p>
+              <h2>Выберите класс</h2>
+            </div>
+            <div class="section-head__side">
+              <span id="team-label" class="pill pill--blue">Синие</span>
+              <span class="section-head__note">Стандартное оружие</span>
+            </div>
+          </div>
+          <div id="landing-classes" class="class-grid"></div>
+          <div class="class-blurb" id="class-blurb">
+            <div class="class-blurb__mark" id="blurb-mark"></div>
+            <div>
+              <p class="eyebrow" id="blurb-role"></p>
+              <h3 id="blurb-name"></h3>
+              <p id="blurb-desc"></p>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer class="landing__footer">
+        <p>Фанатский проект. Не связан с Valve Corporation. Все модели, карта и звуки созданы с нуля.</p>
+        <p class="landing__footer-right">Сборка <span class="mono">LOWPOLY</span> · Three.js</p>
+      </footer>
+    </section>
+
+    <!-- ================================================================ ONLINE -->
+    <div id="online-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="online-title">
+      <div class="modal__backdrop" data-close="online"></div>
+      <div class="modal__panel modal__panel--online">
+        <button class="modal__close" type="button" data-close="online" aria-label="Закрыть">×</button>
+        <p class="eyebrow"><span>RELAY</span> СЕТЕВАЯ ИГРА</p>
+        <h2 id="online-title">Комната без своего сервера</h2>
+        <p class="modal__lede">Хост открывает комнату, остальные подключаются по короткому коду. Соединение идёт через публичный relay, поэтому для игры нужен интернет. Ник и класс берутся из главного меню.</p>
+        <div class="online-actions">
+          <div class="online-card">
+            <h3>Создать комнату</h3>
+            <p>Вы станете хостом. Ваш браузер будет считать мир, ботов и разведданные.</p>
+            <button id="online-create" class="btn btn--primary btn--sm" type="button">СОЗДАТЬ КОМНАТУ</button>
+          </div>
+          <div class="online-card">
+            <h3>Войти по коду</h3>
+            <p>Попросите у хоста пятизначный код комнаты.</p>
+            <div class="code-row">
+              <input id="online-code" class="code-input" type="text" maxlength="5" autocomplete="off" spellcheck="false" placeholder="XXXXX" aria-label="Код комнаты">
+              <button id="online-join" class="btn btn--ghost btn--sm" type="button">ВОЙТИ</button>
+            </div>
+          </div>
+        </div>
+        <p class="online-note" id="online-note">Публичный MQTT-relay (EMQX / HiveMQ / Mosquitto / Eclipse) · без регистрации · до 18 игроков</p>
+      </div>
+    </div>
+
+    <!-- ================================================================ LOADING -->
+    <div id="loading" class="modal hidden" role="dialog" aria-modal="true" aria-label="Загрузка">
+      <div class="modal__panel modal__panel--loading">
+        <div class="spinner" aria-hidden="true"></div>
+        <p class="eyebrow"><span>СЕКУНДУ</span></p>
+        <h2 id="loading-text">Собираем два форта…</h2>
+        <p class="modal__lede" id="loading-sub">Готовим классы, оружие и разведданные.</p>
+      </div>
+    </div>
+
+    <!-- ==================================================================== HUD -->
+    <section id="hud" class="hud hidden" aria-label="Игровой интерфейс">
+      <div id="hurt-vignette" class="hurt-vignette" aria-hidden="true"></div>
+      <div id="low-hp-vignette" class="low-hp-vignette" aria-hidden="true"></div>
+      <div id="scope" class="scope hidden" aria-hidden="true">
+        <div class="scope__lens"></div>
+        <div class="scope__line scope__line--h"></div>
+        <div class="scope__line scope__line--v"></div>
+        <div class="scope__tick scope__tick--one"></div>
+        <div class="scope__tick scope__tick--two"></div>
+        <div class="scope__charge"><i id="scope-charge"></i></div>
+      </div>
+
+      <div class="hud-top">
+        <div class="objective">
+          <div class="score-chip score-chip--blue">
+            <span class="score-chip__team">BLU</span>
+            <span class="score-chip__score" id="score-blue">0</span>
+          </div>
+          <div class="objective__center">
+            <div class="objective__label" id="objective-label">ЗАХВАТИТЕ РАЗВЕДДАННЫЕ</div>
+            <div class="objective__intel">
+              <span class="intel-pip intel-pip--blue" id="intel-blue">синие</span>
+              <span class="intel-vs">×</span>
+              <span class="intel-pip intel-pip--red" id="intel-red">красные</span>
+            </div>
+            <div class="score-goal">до <b id="score-goal">3</b> захватов</div>
+          </div>
+          <div class="score-chip score-chip--red">
+            <span class="score-chip__score" id="score-red">0</span>
+            <span class="score-chip__team">RED</span>
+          </div>
+        </div>
+        <div class="hud-meta">
+          <div id="room-chip" class="room-chip hidden">Комната <b id="room-code-hud"></b></div>
+          <div class="match-timer" id="match-timer">00:00</div>
+        </div>
+      </div>
+
+      <div id="announce" class="announce" aria-live="polite"></div>
+      <div id="killfeed" class="killfeed" aria-live="polite"></div>
+
+      <div id="crosshair" class="crosshair" aria-hidden="true">
+        <i></i><i></i><i></i><i></i><b></b>
+      </div>
+      <div id="hitmarker" class="hitmarker" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+
+      <div id="objective-markers" class="objective-markers" aria-hidden="true"></div>
+      <div id="nametags" class="nametags" aria-hidden="true"></div>
+
+      <div class="hud-left">
+        <div class="class-strip">
+          <div class="class-strip__icon" id="hud-class-icon"></div>
+          <div class="class-strip__text">
+            <span class="class-strip__name" id="hud-class-name">Солдат</span>
+            <span class="class-strip__role" id="hud-class-role">Атака</span>
+          </div>
+        </div>
+        <div class="health-block">
+          <div class="health-block__head">
+            <span class="health-block__label">ЗДОРОВЬЕ</span>
+            <span class="health-block__value"><b id="hud-hp">200</b><small id="hud-hp-max">/ 200</small></span>
+          </div>
+          <div class="health-bar"><i id="hud-hp-bar"></i></div>
+          <div class="status-row">
+            <span id="hud-status-fire" class="status-chip status-chip--fire hidden">ГОРИТ</span>
+            <span id="hud-status-uber" class="status-chip status-chip--uber hidden">УБЕР</span>
+            <span id="hud-status-water" class="status-chip hidden">В ВОДЕ</span>
+            <span id="hud-status-carry" class="status-chip status-chip--carry hidden">РАЗВЕДДАННЫЕ</span>
+          </div>
+        </div>
+        <div class="ability-block" id="ability-block">
+          <div class="ability-block__head"><span id="ability-label">УБЕР‑ЗАРЯД</span><span id="ability-value">0%</span></div>
+          <div class="ability-bar"><i id="ability-bar"></i></div>
+          <p class="ability-hint" id="ability-hint"></p>
+        </div>
+      </div>
+
+      <div class="hud-right">
+        <div class="weapon-block">
+          <div class="weapon-block__name" id="hud-weapon-name">Ракетница</div>
+          <div class="weapon-block__ammo">
+            <span class="ammo-clip" id="hud-ammo-clip">4</span>
+            <span class="ammo-sep">/</span>
+            <span class="ammo-reserve" id="hud-ammo-reserve">20</span>
+          </div>
+          <div class="reload-bar"><i id="hud-reload-bar"></i></div>
+          <div class="weapon-slots" id="weapon-slots"></div>
+        </div>
+        <div class="ad-hint" id="class-hint"></div>
+      </div>
+
+      <div class="hud-center-bottom">
+        <div id="carry-notice" class="carry-notice hidden">ВЫ НЕСЁТЕ РАЗВЕДДАННЫЕ — ВЕРНИТЕСЬ НА БАЗУ</div>
+        <div id="build-bar" class="build-bar hidden"></div>
+        <div id="spy-panel" class="spy-panel hidden"></div>
+        <div id="hud-keys" class="hud-keys"></div>
+      </div>
+
+      <button id="hud-pause" class="hud-pause" type="button" aria-label="Пауза">II</button>
+    </section>
+
+    <!-- =============================================================== DEATH -->
+    <section id="death-screen" class="screen overlay hidden" aria-label="Возрождение">
+      <div class="overlay__shade"></div>
+      <div class="death-panel">
+        <p class="eyebrow"><span>ВОЗРОЖДЕНИЕ</span></p>
+        <h2>Вы пали</h2>
+        <p class="death-panel__cause" id="death-cause">Следующий выход — через несколько секунд.</p>
+        <div class="death-panel__top">
+          <div class="respawn-clock">
+            <span class="respawn-clock__num" id="respawn-count">5</span>
+            <span class="respawn-clock__label" id="respawn-label">до возрождения</span>
+          </div>
+          <button id="respawn-btn" class="btn btn--primary" type="button" disabled>ВОЗРОДИТЬСЯ</button>
+        </div>
+        <div class="death-panel__classes">
+          <p class="eyebrow"><span>КЛАСС</span> выберите заново</p>
+          <div id="death-classes" class="class-grid class-grid--compact"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =============================================================== PAUSE -->
+    <section id="pause" class="screen overlay hidden" aria-label="Пауза">
+      <div class="overlay__shade"></div>
+      <div class="pause-panel">
+        <p class="eyebrow"><span>ПАУЗА</span></p>
+        <h2>Передышка</h2>
+        <p class="pause-panel__room" id="pause-room"></p>
+        <div class="pause-panel__buttons">
+          <button id="resume-btn" class="btn btn--primary" type="button">ПРОДОЛЖИТЬ</button>
+          <button id="change-class-btn" class="btn btn--ghost" type="button">СМЕНИТЬ КЛАСС</button>
+          <button id="pause-settings-btn" class="btn btn--ghost btn--sm" type="button">НАСТРОЙКИ</button>
+          <button id="leave-btn" class="btn btn--danger btn--sm" type="button">ВЫЙТИ В МЕНЮ</button>
+        </div>
+        <div class="pause-panel__help">
+          <span><kbd>WASD</kbd> движение</span><span><kbd>Space</kbd> прыжок</span><span><kbd>C</kbd> присесть</span><span><kbd>B</kbd> постройки / маскировка</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================== END -->
+    <section id="end-screen" class="screen overlay hidden" aria-label="Итоги матча">
+      <div class="overlay__shade"></div>
+      <div class="end-panel">
+        <p class="eyebrow" id="end-eyebrow"><span>МАТЧ ЗАВЕРШЁН</span></p>
+        <h2 id="end-title">Победа синих</h2>
+        <p class="end-panel__score" id="end-score">3 : 0</p>
+        <p class="end-panel__sub" id="end-sub"></p>
+        <div id="end-stats" class="end-stats"></div>
+        <div class="end-panel__buttons">
+          <button id="end-again-btn" class="btn btn--primary hidden" type="button">ЕЩЁ РАЗ</button>
+          <button id="end-menu-btn" class="btn btn--ghost" type="button">В МЕНЮ</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========================================================= SCOREBOARD -->
+    <section id="scoreboard" class="screen overlay overlay--scoreboard hidden" aria-label="Таблица счёта">
+      <div class="scoreboard-panel">
+        <div class="scoreboard-panel__head">
+          <p class="eyebrow"><span>ТАБЛО</span> СЧЁТ МАТЧА</p>
+          <div class="scoreboard-panel__score"><span class="blue" id="sb-blue">0</span><i>:</i><span class="red" id="sb-red">0</span></div>
+        </div>
+        <div class="scoreboard-tables">
+          <div class="scoreboard-team">
+            <h3><i class="dot dot--blue"></i> Синие</h3>
+            <div class="scoreboard-rows" id="scoreboard-blue"></div>
+          </div>
+          <div class="scoreboard-team">
+            <h3><i class="dot dot--red"></i> Красные</h3>
+            <div class="scoreboard-rows" id="scoreboard-red"></div>
+          </div>
+        </div>
+        <p class="scoreboard-note">Отпустите <kbd>Tab</kbd>, чтобы вернуться в бой.</p>
+      </div>
+    </section>
+
+    <!-- ============================================================ NET ERROR -->
+    <section id="net-error" class="screen overlay hidden" aria-label="Ошибка сети">
+      <div class="overlay__shade"></div>
+      <div class="pause-panel">
+        <p class="eyebrow"><span>СВЯЗЬ</span> ПРЕРВАНА</p>
+        <h2>Комната недоступна</h2>
+        <p class="pause-panel__room" id="net-error-text">Соединение потеряно.</p>
+        <div class="pause-panel__buttons">
+          <button id="net-error-menu-btn" class="btn btn--primary" type="button">В МЕНЮ</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================== MODALS -->
+    <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="modal__backdrop" data-close="settings"></div>
+      <div class="modal__panel modal__panel--settings">
+        <button class="modal__close" type="button" data-close="settings" aria-label="Закрыть">×</button>
+        <p class="eyebrow"><span>НАСТРОЙКИ</span></p>
+        <h2 id="settings-title">Управление и картинка</h2>
+        <label class="range-row">
+          <span>Чувствительность мыши <b id="sens-value">2.4</b></span>
+          <input id="sens-range" type="range" min="0.8" max="6" step="0.1" value="2.4">
+        </label>
+        <label class="range-row">
+          <span>Угол обзора (FOV) <b id="fov-value">68°</b></span>
+          <input id="fov-range" type="range" min="56" max="92" step="1" value="68">
+        </label>
+        <label class="range-row">
+          <span>Громкость <b id="vol-value">65%</b></span>
+          <input id="vol-range" type="range" min="0" max="100" step="1" value="65">
+        </label>
+        <p class="settings-note">Настройки сохраняются в браузере. Для игры нужны клавиатура и мышь — мобильные экраны не поддерживаются.</p>
+        <button id="settings-done" class="btn btn--primary btn--sm" type="button">ГОТОВО</button>
+      </div>
+    </div>
+
+    <div id="enter-overlay" class="click-overlay hidden" aria-label="Захват мыши">
+      <div>
+        <div class="click-overlay__icon">+</div>
+        <p>Кликните, чтобы захватить мышь</p>
+        <small>Esc — пауза</small>
+      </div>
+    </div>
+
+    <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  </div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
