@@ -2,7 +2,7 @@
 
 import * as THREE from 'three';
 import {
-  CLASSES, CLASS_ORDER, TEAMS, TEAM_KEYS, BUILDABLES, BUILD_MENU, MATCH, WEAPONS, randomNickname,
+  CLASSES, CLASS_ORDER, TEAMS, TEAM_KEYS, GAME_MODES, BUILDABLES, BUILD_MENU, MATCH, WEAPONS, randomNickname,
 } from './config.js';
 
 const SIGILS = {
@@ -51,6 +51,7 @@ export class UI {
   constructor() {
     this.selectedClass = 'soldier';
     this.team = 'blue';
+    this.gameMode = 'ctf';
     this.deathSelectedClass = 'soldier';
     this.currentMatch = null;
     this.feedTimers = new Set();
@@ -71,16 +72,19 @@ export class UI {
     this.els = {
       boot: el('boot'), bootStatus: el('boot-status'), bootBar: el('boot-bar'),
       landing: el('landing'), nickname: el('nickname'), nickError: el('nick-error'),
-      randomNick: el('random-nick'), teamToggle: el('team-toggle'), teamLabel: el('team-label'),
+      randomNick: el('random-nick'), teamToggle: el('team-toggle'), teamLabel: el('team-label'), modeToggle: el('mode-toggle'), heroMap: el('hero-map'), heroLine: el('hero-line'),
+      objectiveIntel: el('objective-intel'), kothObjective: el('koth-objective'), kothStatus: el('koth-status'), kothProgress: el('koth-progress'), kothBar: el('koth-bar'), scoreGoalUnit: el('score-goal-unit'),
       landingClasses: el('landing-classes'), classBlurb: el('class-blurb'), blurbMark: el('blurb-mark'),
       blurbRole: el('blurb-role'), blurbName: el('blurb-name'), blurbDesc: el('blurb-desc'),
       onlineModal: el('online-modal'), lobbyList: el('lobby-list'), lobbyStatus: el('lobby-status'), loadingModal: el('loading'), loadingText: el('loading-text'),
-      loadingSub: el('loading-sub'), settingsModal: el('settings-modal'),
+      loadingSub: el('loading-sub'), settingsModal: el('settings-modal'), historyModal: el('history-modal'), historyList: el('history-list'),
       hud: el('hud'), hurt: el('hurt-vignette'), lowHp: el('low-hp-vignette'), scope: el('scope'), scopeCharge: el('scope-charge'),
       scoreBlue: el('score-blue'), scoreRed: el('score-red'), objectiveLabel: el('objective-label'),
       intelBlue: el('intel-blue'), intelRed: el('intel-red'), scoreGoal: el('score-goal'),
       roomChip: el('room-chip'), roomCodeHud: el('room-code-hud'), matchTimer: el('match-timer'),
       announce: el('announce'), killfeed: el('killfeed'), crosshair: el('crosshair'), hitmarker: el('hitmarker'),
+      chatPanel: el('chat-panel'), chatLog: el('chat-log'), chatInputRow: el('chat-input-row'), chatInput: el('chat-input'), chatChannel: el('chat-channel'),
+      radial: el('radial'), radialTitle: el('radial-title'), radialHint: el('radial-hint'), radialItems: [...document.querySelectorAll('#radial [data-radial]')],
       objectiveMarkers: el('objective-markers'), nametags: el('nametags'),
       classIcon: el('hud-class-icon'), className: el('hud-class-name'), classRole: el('hud-class-role'),
       hp: el('hud-hp'), hpMax: el('hud-hp-max'), hpBar: el('hud-hp-bar'),
@@ -96,7 +100,7 @@ export class UI {
       respawnLabel: el('respawn-label'), deathClasses: el('death-classes'),
       pause: el('pause'), pauseRoom: el('pause-room'),
       end: el('end-screen'), endEyebrow: el('end-eyebrow'), endTitle: el('end-title'), endScore: el('end-score'),
-      endSub: el('end-sub'), endStats: el('end-stats'), endAgain: el('end-again-btn'), endMenu: el('end-menu-btn'),
+      endSub: el('end-sub'), endLocal: el('end-local'), endLocalClass: el('end-local-class'), endLocalLine: el('end-local-line'), endLocalStats: el('end-local-stats'), endStats: el('end-stats'), endAgain: el('end-again-btn'), endMenu: el('end-menu-btn'),
       scoreboard: el('scoreboard'), sbBlue: el('sb-blue'), sbRed: el('sb-red'),
       scoreboardBlue: el('scoreboard-blue'), scoreboardRed: el('scoreboard-red'),
       netError: el('net-error'), netErrorText: el('net-error-text'), netErrorMenu: el('net-error-menu-btn'),
@@ -112,6 +116,12 @@ export class UI {
     this.onModalClose = null;
     this.onJoinRoom = null;
     this.lobbyRooms = [];
+    this.onChatSubmit = null;
+    this.onChatCancel = null;
+    this.onChatToggleChannel = null;
+    this.onModeChange = null;
+    this.chatOpen = false;
+    this.chatChannel = 'team';
     this.renderClassCards();
     this.updateBlurb();
   }
@@ -153,14 +163,24 @@ export class UI {
     label.classList.add(team === 'red' ? 'pill--red' : 'pill--blue');
   }
 
-  getLandingConfig() {
-    return { name: this.els.nickname.value.trim(), cls: this.selectedClass, team: this.team };
+  setGameMode(mode) {
+    this.gameMode = GAME_MODES[mode] ? mode : 'ctf';
+    for (const btn of this.els.modeToggle?.querySelectorAll('[data-mode]') || []) {
+      btn.classList.toggle('is-active', btn.dataset.mode === this.gameMode);
+    }
+    if (this.els.heroMap) this.els.heroMap.textContent = this.gameMode === 'koth' ? 'Перевал.' : 'Два форта.';
+    if (this.els.heroLine) this.els.heroLine.textContent = this.gameMode === 'koth' ? 'Одна вершина.' : 'Один мост.';
   }
 
-  setLandingState({ name = '', cls = 'soldier', team = 'blue' } = {}) {
+  getLandingConfig() {
+    return { name: this.els.nickname.value.trim(), cls: this.selectedClass, team: this.team, gameMode: this.gameMode };
+  }
+
+  setLandingState({ name = '', cls = 'soldier', team = 'blue', gameMode = 'ctf' } = {}) {
     this.els.nickname.value = name;
     if (CLASSES[cls]) this.selectedClass = cls;
     this.setTeam(TEAMS[team] ? team : 'blue');
+    this.setGameMode(gameMode);
     this.renderClassCards();
     this.updateBlurb();
   }
@@ -194,17 +214,23 @@ export class UI {
 
   showLanding(show) { this.els.landing.classList.toggle('hidden', !show); }
   showHud(show) { this.els.hud.classList.toggle('hidden', !show); }
-  showLoading(show, text = 'Собираем два форта…', sub = '') {
+  showLoading(show, text = 'Собираем карту…', sub = '') {
     this.els.loadingModal.classList.toggle('hidden', !show);
     if (text) this.els.loadingText.textContent = text;
     if (sub !== undefined) this.els.loadingSub.textContent = sub;
   }
 
+  modalElement(name) {
+    if (name === 'online') return this.els.onlineModal;
+    if (name === 'settings') return this.els.settingsModal;
+    if (name === 'history') return this.els.historyModal;
+    return this.els.loadingModal;
+  }
   openModal(name) {
-    this.els[name === 'online' ? 'onlineModal' : name === 'settings' ? 'settingsModal' : 'loadingModal'].classList.remove('hidden');
+    this.modalElement(name)?.classList.remove('hidden');
   }
   closeModal(name) {
-    this.els[name === 'online' ? 'onlineModal' : name === 'settings' ? 'settingsModal' : 'loadingModal'].classList.add('hidden');
+    this.modalElement(name)?.classList.add('hidden');
   }
 
   showDeath(match, actor) {
@@ -308,7 +334,7 @@ export class UI {
       const meta = document.createElement('small');
       const dot = document.createElement('i');
       dot.className = 'lobby-room__dot';
-      meta.append(dot, document.createTextNode([cls?.name, team?.name].filter(Boolean).join(' · ') || 'Комната'));
+      meta.append(dot, document.createTextNode([GAME_MODES[room.mode]?.short, cls?.name, team?.name].filter(Boolean).join(' · ') || 'Комната'));
       info.append(host, meta);
 
       const players = document.createElement('span');
@@ -323,6 +349,92 @@ export class UI {
       frag.append(btn);
     }
     box.replaceChildren(frag);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Chat and quick-command wheel
+  // ---------------------------------------------------------------------------
+
+  showChat(show) {
+    this.els.chatPanel.classList.toggle('hidden', !show);
+    if (!show) this.closeChatInput();
+  }
+
+  clearChat() {
+    this.els.chatLog.replaceChildren();
+    this.closeChatInput();
+  }
+
+  openChatInput(channel = 'team') {
+    this.chatOpen = true;
+    this.setChatChannel(channel);
+    this.els.chatInputRow.classList.remove('hidden');
+    this.els.chatPanel.classList.remove('hidden');
+    this.els.chatInput.value = '';
+    this.els.chatInput.focus();
+  }
+
+  closeChatInput() {
+    this.chatOpen = false;
+    this.els.chatInputRow?.classList.add('hidden');
+    if (this.els.chatInput) {
+      this.els.chatInput.value = '';
+      this.els.chatInput.blur?.();
+    }
+  }
+
+  setChatChannel(channel) {
+    this.chatChannel = channel === 'all' ? 'all' : 'team';
+    const label = this.chatChannel === 'all' ? 'ВСЕ' : 'КОМАНДА';
+    if (this.els.chatChannel) {
+      this.els.chatChannel.textContent = label;
+      this.els.chatChannel.classList.toggle('is-all', this.chatChannel === 'all');
+    }
+    if (this.els.chatInput) {
+      this.els.chatInput.placeholder = this.chatChannel === 'all' ? 'Сообщение всем…' : 'Сообщение команде…';
+      if (this.chatOpen) this.els.chatInput.focus();
+    }
+  }
+
+  addChatMessage(entry, localId = '') {
+    const row = document.createElement('div');
+    row.className = `chat-line chat-line--${entry.channel === 'all' ? 'all' : 'team'}`;
+    if (entry.from && entry.from === localId) row.classList.add('is-local');
+    const tag = document.createElement('span');
+    tag.className = 'chat-line__tag';
+    tag.textContent = entry.channel === 'all' ? 'ВСЕ' : 'КОМАНДА';
+    const name = document.createElement('span');
+    name.className = 'chat-line__name';
+    name.style.color = TEAMS[entry.team]?.cssLight || 'var(--paper)';
+    name.textContent = entry.name || 'Игрок';
+    const text = document.createElement('span');
+    text.className = 'chat-line__text';
+    text.textContent = entry.text || '';
+    row.append(tag, name, text);
+    this.els.chatLog.append(row);
+    while (this.els.chatLog.children.length > 7) this.els.chatLog.firstElementChild?.remove();
+    this.els.chatLog.scrollTop = this.els.chatLog.scrollHeight;
+  }
+
+  showRadial({ title = '', hint = '', items = [] } = {}) {
+    this.els.radialTitle.textContent = title;
+    this.els.radialHint.textContent = hint;
+    this.els.radialItems.forEach((item, i) => {
+      item.querySelector('span').textContent = items[i] || '';
+      item.classList.remove('is-active');
+    });
+    this.els.radial.classList.remove('hidden');
+    this.els.radial.setAttribute('aria-hidden', 'false');
+  }
+
+  setRadialSelection(index) {
+    this.els.radialItems.forEach((item, i) => item.classList.toggle('is-active', i === index));
+  }
+
+  hideRadial() {
+    this.els.radial.classList.add('hidden');
+    this.els.radial.setAttribute('aria-hidden', 'true');
+    this.els.radialItems.forEach((item) => item.classList.remove('is-active'));
   }
 
   setSettings(settings) {
@@ -343,7 +455,7 @@ export class UI {
   // End screen, scoreboard
   // ---------------------------------------------------------------------------
 
-  showEndSummary({ winner, scores, localTeam, players, online }) {
+  showEndSummary({ winner, scores, localTeam, localCls, localStats, players, online }) {
     const won = winner === localTeam;
     const teamName = winner ? TEAMS[winner].name : '';
     const localName = localTeam === 'blue' ? 'синих' : 'красных';
@@ -354,6 +466,33 @@ export class UI {
     this.els.endSub.textContent = winner
       ? `${teamName} забирают матч. ${online ? 'Спасибо за игру в комнате!' : 'Можно сыграть ещё раз.'}`
       : 'Матч завершён.';
+    if (localCls && localStats && this.els.endLocal) {
+      this.els.endLocal.classList.remove('hidden');
+      this.els.endLocalClass.textContent = CLASSES[localCls]?.name || 'Боец';
+      this.els.endLocalLine.textContent = `Убийства / смерти: ${localStats.kills || 0} / ${localStats.deaths || 0}`;
+      const accuracy = localStats.shots > 0
+        ? `${Math.round((localStats.hits || 0) / localStats.shots * 100)}%`
+        : '—';
+      const tiles = [
+        ['Точность', accuracy],
+        ['Урон', Math.round(localStats.damage || 0).toLocaleString('ru-RU')],
+        ['Лечение', Math.round(localStats.healing || 0).toLocaleString('ru-RU')],
+        ['Захваты', String(localStats.captures || 0)],
+        ['Лучшая серия', String(localStats.bestStreak || 0)],
+        ['Дом. / месть', `${localStats.dominations || 0} / ${localStats.revenges || 0}`],
+      ];
+      this.els.endLocalStats.replaceChildren();
+      for (const [label, value] of tiles) {
+        const tile = document.createElement('div');
+        tile.className = 'end-local-stat';
+        const l = document.createElement('span'); l.className = 'end-local-stat__label'; l.textContent = label;
+        const v = document.createElement('span'); v.className = 'end-local-stat__value'; v.textContent = value;
+        tile.append(l, v);
+        this.els.endLocalStats.append(tile);
+      }
+    } else {
+      this.els.endLocal?.classList.add('hidden');
+    }
     this.els.endStats.innerHTML = '';
     const best = [...players].sort((a, b) => b.score - a.score || b.kills - a.kills).slice(0, 8);
     best.forEach((p, i) => {
@@ -370,13 +509,71 @@ export class UI {
     this.els.end.classList.remove('hidden');
   }
 
+  showHistory(entries = []) {
+    const box = this.els.historyList;
+    if (!box) return;
+    box.replaceChildren();
+    if (!Array.isArray(entries) || !entries.length) {
+      const empty = document.createElement('p');
+      empty.className = 'history-empty';
+      empty.textContent = 'Пока нет завершённых матчей. Сыграйте первую игру — результат появится здесь.';
+      box.append(empty);
+      return;
+    }
+    for (const entry of entries) {
+      const row = document.createElement('div');
+      const result = entry.result === 'win' ? 'win' : entry.result === 'loss' ? 'loss' : 'draw';
+      row.className = `history-item history-item--${result}`;
+      const stats = entry.stats || {};
+      const head = document.createElement('div');
+      head.className = 'history-item__head';
+      const title = document.createElement('b');
+      title.textContent = `${entry.modeName || 'Матч'}${entry.mapName ? ` · ${entry.mapName}` : ''}`;
+      const score = document.createElement('span');
+      score.className = 'history-item__result';
+      score.textContent = `${result === 'win' ? 'Победа' : result === 'loss' ? 'Поражение' : 'Ничья'} · ${Math.round(entry.scores?.blue || 0)} : ${Math.round(entry.scores?.red || 0)}`;
+      head.append(title, score);
+
+      const meta = document.createElement('div');
+      meta.className = 'history-item__meta';
+      let dateText = '';
+      const date = new Date(entry.at);
+      if (Number.isFinite(date.getTime())) {
+        dateText = date.toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+      }
+      const teamName = TEAMS[entry.localTeam]?.name || '';
+      const className = CLASSES[entry.localCls]?.name || '';
+      meta.textContent = [
+        dateText,
+        className,
+        teamName,
+        entry.online ? 'онлайн' : 'с ботами',
+      ].filter(Boolean).join(' · ');
+
+      const line = document.createElement('div');
+      line.className = 'history-item__stats';
+      const accuracy = stats.shots > 0 ? `${Math.round((stats.hits || 0) / stats.shots * 100)}%` : '—';
+      line.textContent = [
+        `У/С ${stats.kills || 0}/${stats.deaths || 0}`,
+        `Точность ${accuracy}`,
+        `Урон ${Math.round(stats.damage || 0)}`,
+        `Лечение ${Math.round(stats.healing || 0)}`,
+        `Захваты ${stats.captures || 0}`,
+        `Серия ${stats.bestStreak || 0}`,
+        `Дом./месть ${stats.dominations || 0}/${stats.revenges || 0}`,
+      ].join(' · ');
+      row.append(head, meta, line);
+      box.append(row);
+    }
+  }
+
   updateScoreboard(match) {
     const render = (team) => {
       const list = match.actorList.filter((a) => a.team === team).sort((a, b) => b.score - a.score || b.stats.kills - a.stats.kills);
       const wrap = document.createElement('div');
       const head = document.createElement('div');
       head.className = 'sb-head';
-      head.innerHTML = `<span>#</span><span>Игрок / класс</span><span>УБ</span><span>СМ</span><span>ЗАХ</span><span>ОЧКИ</span>`;
+      head.innerHTML = `<span>#</span><span>Игрок / класс</span><span>УБ</span><span>СМ</span><span>ЗАХ</span><span>СЕР</span><span>ДОМ</span><span>ОЧКИ</span>`;
       wrap.append(head);
       list.forEach((a, i) => {
         const row = document.createElement('div');
@@ -385,11 +582,20 @@ export class UI {
         const name = document.createElement('span'); name.className = 'sb-row__name';
         name.textContent = a.name;
         const cls = document.createElement('small'); cls.textContent = ` ${a.classDef.name}`; name.append(cls);
+        if (match.isDominating?.(a.id)) {
+          const crown = document.createElement('span');
+          crown.className = 'sb-row__crown';
+          crown.title = 'Сейчас доминирует над игроком';
+          crown.textContent = '♛';
+          name.append(crown);
+        }
         const k = document.createElement('span'); k.className = 'sb-row__stat'; k.textContent = String(a.stats.kills || 0);
         const d = document.createElement('span'); d.className = 'sb-row__stat'; d.textContent = String(a.stats.deaths || 0);
         const c = document.createElement('span'); c.className = 'sb-row__stat'; c.textContent = String(a.stats.captures || 0);
+        const ser = document.createElement('span'); ser.className = 'sb-row__stat'; ser.textContent = String(a.stats.streak || 0);
+        const dom = document.createElement('span'); dom.className = 'sb-row__stat'; dom.textContent = String(a.stats.dominations || 0);
         const s = document.createElement('span'); s.className = 'sb-row__stat'; s.innerHTML = `<b>${a.score}</b>`;
-        row.append(rank, name, k, d, c, s);
+        row.append(rank, name, k, d, c, ser, dom, s);
         wrap.append(row);
       });
       return wrap;
@@ -440,21 +646,51 @@ export class UI {
     this.els.classHint.textContent = this.hintForClass(hud);
 
     // Objective and score.
-    const own = match.flags[a.team];
-    const enemy = match.flags[enemyTeam];
-    const ownHome = own.state === 'home';
-    const enemyHome = enemy.state === 'home';
-    const localCarries = !!hud.carrying;
-    let label;
-    if (!hud.alive) label = 'ВЫ ВНЕ БОЯ';
-    else if (localCarries) label = 'ВЕРНИТЕСЬ НА БАЗУ С РАЗВЕДДАННЫМИ';
-    else if (!ownHome) label = 'ВЕРНИТЕ СВОИ РАЗВЕДДАННЫЕ';
-    else if (enemy.state === 'carried') label = 'ПРИКРОЙТЕ СОЮЗНИКА С РАЗВЕДДАННЫМИ';
-    else if (enemy.state === 'dropped') label = 'ЗАБЕРИТЕ РАЗВЕДДАННЫЕ ВРАГА';
-    else label = 'ЗАХВАТИТЕ РАЗВЕДДАННЫЕ ВРАГА';
-    this.els.objectiveLabel.textContent = label;
-    this.els.intelBlue.textContent = this.intelStatus(match, 'blue', match.local);
-    this.els.intelRed.textContent = this.intelStatus(match, 'red', match.local);
+    if (match.gameMode === 'koth') {
+      const k = match.koth || {};
+      const localTeam = a.team;
+      this.els.objectiveIntel.classList.add('hidden');
+      this.els.kothObjective.classList.remove('hidden');
+      let label;
+      if (!hud.alive) label = 'ВЫ ВНЕ БОЯ';
+      else if (k.contested) label = 'ТОЧКА ОСПАРИВАЕТСЯ';
+      else if (k.owner === localTeam) label = 'УДЕРЖИВАЙТЕ ТОЧКУ';
+      else label = 'ЗАХВАТИТЕ ТОЧКУ';
+      this.els.objectiveLabel.textContent = label;
+      let status = 'ТОЧКА НЕЙТРАЛЬНА';
+      let progressText = '';
+      if (k.contested) status = 'ТОЧКА ОСПАРИВАЕТСЯ';
+      else if (k.capturingTeam) {
+        status = `${TEAMS[k.capturingTeam].name} захватывают`;
+        progressText = `${Math.round(clamp(k.progress || 0, 0, 1) * 100)}%`;
+      } else if (k.owner) status = `${TEAMS[k.owner].name} удерживают`;
+      this.els.kothStatus.textContent = status;
+      this.els.kothProgress.textContent = progressText;
+      const barColor = k.contested ? 'var(--paper-2)'
+        : k.capturingTeam ? TEAMS[k.capturingTeam].css
+          : k.owner ? TEAMS[k.owner].css : 'var(--gold)';
+      this.els.kothBar.style.background = barColor;
+      this.els.kothBar.style.width = `${(k.capturingTeam ? clamp(k.progress || 0, 0, 1) : k.owner ? 1 : 0) * 100}%`;
+      this.els.scoreGoalUnit.textContent = 'очков';
+    } else {
+      this.els.objectiveIntel.classList.remove('hidden');
+      this.els.kothObjective.classList.add('hidden');
+      this.els.scoreGoalUnit.textContent = 'захватов';
+      const own = match.flags[a.team];
+      const enemy = match.flags[enemyTeam];
+      const ownHome = own.state === 'home';
+      const localCarries = !!hud.carrying;
+      let label;
+      if (!hud.alive) label = 'ВЫ ВНЕ БОЯ';
+      else if (localCarries) label = 'ВЕРНИТЕСЬ НА БАЗУ С РАЗВЕДДАННЫМИ';
+      else if (!ownHome) label = 'ВЕРНИТЕ СВОИ РАЗВЕДДАННЫЕ';
+      else if (enemy.state === 'carried') label = 'ПРИКРОЙТЕ СОЮЗНИКА С РАЗВЕДДАННЫМИ';
+      else if (enemy.state === 'dropped') label = 'ЗАБЕРИТЕ РАЗВЕДДАННЫЕ ВРАГА';
+      else label = 'ЗАХВАТИТЕ РАЗВЕДДАННЫЕ ВРАГА';
+      this.els.objectiveLabel.textContent = label;
+      this.els.intelBlue.textContent = this.intelStatus(match, 'blue', match.local);
+      this.els.intelRed.textContent = this.intelStatus(match, 'red', match.local);
+    }
     this.els.scoreBlue.textContent = String(match.scores.blue);
     this.els.scoreRed.textContent = String(match.scores.red);
     this.els.scoreGoal.textContent = String(hud.scoreLimit);
@@ -662,11 +898,33 @@ export class UI {
     victim.className = 'feed-name';
     victim.style.color = TEAMS[entry.victimTeam]?.cssLight || 'var(--paper-2)';
     victim.textContent = entry.victimName || 'Боец';
-    row.append(killer, weapon, victim);
+    row.append(killer);
+    if ((entry.streak || 0) >= 2) {
+      const streak = document.createElement('span');
+      streak.className = 'feed-mark feed-mark--streak';
+      streak.title = 'Серия убийств без смертей';
+      streak.textContent = `×${entry.streak}`;
+      row.append(streak);
+    }
+    row.append(weapon, victim);
     if (entry.headshot || entry.crit || entry.backstab) {
       const mark = document.createElement('span');
       mark.className = 'feed-crit';
       mark.textContent = entry.headshot ? '★' : entry.backstab ? '⚔' : '✦';
+      row.append(mark);
+    }
+    if (entry.dominating) {
+      const mark = document.createElement('span');
+      mark.className = 'feed-mark feed-mark--domination';
+      mark.title = 'Доминирует над жертвой';
+      mark.textContent = 'ДОМ.';
+      row.append(mark);
+    }
+    if (entry.revenge) {
+      const mark = document.createElement('span');
+      mark.className = 'feed-mark feed-mark--revenge';
+      mark.title = 'Месть доминирующему игроку';
+      mark.textContent = 'МЕСТЬ';
       row.append(mark);
     }
     this.els.killfeed.append(row);
@@ -736,6 +994,7 @@ export class UI {
       ['enemy', 'Разведданные врага', 'Забрать'],
       ['own', 'Ваши разведданные', 'Вернуть'],
       ['capture', 'Захват разведданных', 'Вернуться на базу'],
+      ['point', 'Контрольная точка', 'Захватить'],
     ];
     for (const [key, title, sub] of defs) {
       const node = document.createElement('div');
@@ -781,6 +1040,21 @@ export class UI {
     };
 
     const view = match.getLocalHud();
+    if (match.gameMode === 'koth') {
+      const k = match.koth || {};
+      const p = match.kothPoint;
+      let sub = k.owner ? (k.owner === L.team ? 'Ваша команда' : 'У врага') : 'Нейтральна';
+      if (k.contested) sub = 'Оспаривается';
+      else if (k.capturingTeam && k.capturingTeam !== k.owner) sub = `Захват ${Math.round((k.progress || 0) * 100)}%`;
+      const color = k.contested ? 'var(--paper)' : k.owner ? TEAMS[k.owner].css : k.capturingTeam ? TEAMS[k.capturingTeam].css : 'var(--gold)';
+      show('point', p, 'КОНТРОЛЬНАЯ ТОЧКА', sub, color, { iconClass: 'capture' });
+      show('enemy', null);
+      show('own', null);
+      show('capture', null);
+      if (!L.alive) this.objectiveMarkers.point.node.style.display = 'none';
+      return;
+    }
+    show('point', null);
     const own = match.flags[L.team];
     const enemyKey = L.team === 'blue' ? 'red' : 'blue';
     const enemy = match.flags[enemyKey];
@@ -809,7 +1083,7 @@ export class UI {
       show('own', own.pos, 'Ваши разведданные', 'У врага', TEAMS[L.team].css);
     }
     if (!L.alive) {
-      for (const key of ['enemy', 'own', 'capture']) this.objectiveMarkers[key].node.style.display = 'none';
+      for (const key of ['enemy', 'own', 'capture', 'point']) this.objectiveMarkers[key].node.style.display = 'none';
     }
   }
 
@@ -907,6 +1181,13 @@ export class UI {
       this.setTeam(btn.dataset.team);
       this.sound('click');
     });
+    this.els.modeToggle?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-mode]');
+      if (!btn) return;
+      this.setGameMode(btn.dataset.mode);
+      this.sound('click');
+      this.onModeChange?.(this.gameMode);
+    });
     this.els.randomNick.addEventListener('click', () => {
       this.els.nickname.value = randomNickname();
       this.els.nickError.textContent = '';
@@ -924,6 +1205,26 @@ export class UI {
       const row = e.target.closest('.lobby-room');
       if (!row) return;
       this.onJoinRoom?.(row.dataset.roomCode);
+    });
+    this.els.chatChannel?.addEventListener('click', () => {
+      this.onChatToggleChannel?.();
+      this.els.chatInput.focus();
+    });
+    this.els.chatInput?.addEventListener('keydown', (e) => {
+      if (e.isComposing) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.onChatSubmit?.();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.onChatCancel?.();
+      } else if (e.key === 'Tab') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.onChatToggleChannel?.();
+      }
     });
     for (const btn of document.querySelectorAll('[data-close]')) {
       btn.addEventListener('click', () => {

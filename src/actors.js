@@ -65,7 +65,11 @@ export class Actor {
     this.buildMenuOpen = false;
     this.buildSelection = 0;
     this.pendingClass = this.cls;
-    this.stats = { kills: 0, deaths: 0, captures: 0 };
+    this.stats = {
+      kills: 0, deaths: 0, captures: 0,
+      shots: 0, hits: 0, damage: 0, healing: 0,
+      dominations: 0, revenges: 0, streak: 0, bestStreak: 0,
+    };
     this.lastHealTime = -99;
     this.lastDamageTime = -99;
     this.lastAttacker = null;
@@ -117,7 +121,7 @@ export class Actor {
   }
 
   get score() {
-    return this.stats.kills + this.stats.captures * 3;
+    return this.stats.kills + this.stats.captures * 3 + (this.stats.dominations || 0) + (this.stats.revenges || 0);
   }
 
   get currentWeaponId() {

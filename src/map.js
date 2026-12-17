@@ -5,6 +5,11 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { TEAMS, CLASS_ORDER } from './config.js';
 
+export const MAP_NAMES = {
+  twoforts: 'Два форта',
+  koth: 'Перевал',
+};
+
 export const MAP = {
   halfX: 34,
   halfZ: 62,
@@ -69,6 +74,9 @@ const MATERIALS = {
   leafLight: 0x6e8250,
   leafDark: 0x425837,
   wheat: 0xc6a650,
+  snow: 0xe3e5df,
+  snowDark: 0xb8c3c3,
+  ice: 0x9bbcc4,
   red: 0xb74c3f,
   blue: 0x3c6fa6,
 };
@@ -196,10 +204,11 @@ export class NavGraph {
 // ---------------------------------------------------------------------------
 
 export class Level {
-  constructor(scene) {
+  constructor(scene, mapId = 'twoforts') {
     this.scene = scene;
+    this.mapId = mapId === 'koth' ? 'koth' : 'twoforts';
     this.root = new THREE.Group();
-    this.root.name = 'TwoForts';
+    this.root.name = this.mapId === 'koth' ? 'MountainPass' : 'TwoForts';
     scene.add(this.root);
 
     this.floors = [];
@@ -211,6 +220,9 @@ export class Level {
     this.materials = {};
     this.clock = 0;
     this.waveTimer = 0;
+    this.spawnRooms = {};
+    this.kothPoint = null;
+    this.kothPointNodes = [];
 
     this.spawnPoints = { blue: [], red: [] };
     this.flagHomes = {};
@@ -224,13 +236,19 @@ export class Level {
     this.nav = new NavGraph();
 
     this.buildEnvironment();
-    this.buildGround();
-    this.buildRiverAndBridge();
-    this.buildBases();
-    this.buildTunnel();
-    this.buildNav();
-    this.buildBounds();
-    this.buildPickups();
+    if (this.mapId === 'koth') {
+      this.buildArenaMap();
+      this.buildArenaNav();
+      this.buildArenaPickups();
+    } else {
+      this.buildGround();
+      this.buildRiverAndBridge();
+      this.buildBases();
+      this.buildTunnel();
+      this.buildNav();
+      this.buildBounds();
+      this.buildPickups();
+    }
     this.finalizeStatic();
   }
 
@@ -424,15 +442,25 @@ export class Level {
   }
 
   isInWater(x, z, feet) {
+    if (this.mapId === 'koth') return false;
     return Math.abs(x) <= MAP.halfX && Math.abs(z) <= MAP.riverHalfZ && feet < MAP.waterY - 0.1;
   }
 
   isInSpawnRoom(team, x, z, y = 0) {
+    if (this.mapId === 'koth') {
+      const r = this.spawnRooms[team];
+      if (!r) return false;
+      return x >= r.x0 && x <= r.x1 && z >= r.z0 && z <= r.z1 && y >= -0.4 && y <= 4.0;
+    }
     const s = TEAMS[team].sign;
     return Math.abs(y) < 1.1 && Math.abs(x) <= MAP.baseHalf - 0.2 && z * s >= 47.2 && z * s <= 55.8;
   }
 
   isInBase(team, x, z) {
+    if (this.mapId === 'koth') {
+      const s = TEAMS[team].sign;
+      return z * s >= 18;
+    }
     const s = TEAMS[team].sign;
     const zz = z * s;
     return Math.abs(x) <= MAP.baseHalf && zz >= MAP.baseFront && zz <= MAP.baseRear;
@@ -496,12 +524,13 @@ export class Level {
   // ---- map construction --------------------------------------------------------
 
   buildEnvironment() {
+    const cold = this.mapId === 'koth';
     const skyGeo = new THREE.SphereGeometry(460, 28, 18);
     const pos = skyGeo.getAttribute('position');
     const colors = new Float32Array(pos.count * 3);
-    const cTop = new THREE.Color(0x496f98);
-    const cMid = new THREE.Color(0xe7b58e);
-    const cLow = new THREE.Color(0xdccbb0);
+    const cTop = new THREE.Color(cold ? 0x36597b : 0x496f98);
+    const cMid = new THREE.Color(cold ? 0xaebcc4 : 0xe7b58e);
+    const cLow = new THREE.Color(cold ? 0xd7d9d4 : 0xdccbb0);
     const tmp = new THREE.Color();
     for (let i = 0; i < pos.count; i++) {
       const h = pos.getY(i) / 460;
@@ -525,12 +554,13 @@ export class Level {
     sun.name = 'SunDisc';
     this.root.add(sun);
 
-    this.scene.fog = new THREE.Fog(0xddc4a4, 95, 320);
+    this.fog = new THREE.Fog(cold ? 0xc2ccd0 : 0xddc4a4, cold ? 82 : 95, cold ? 300 : 320);
+    this.scene.fog = this.fog;
 
-    const hemi = new THREE.HemisphereLight(0xcfe4ff, 0x6b5a43, 1.15);
-    this.scene.add(hemi);
+    const hemi = new THREE.HemisphereLight(cold ? 0xdce8ff : 0xcfe4ff, cold ? 0x7c8a82 : 0x6b5a43, cold ? 1.25 : 1.15);
+    this.root.add(hemi);
 
-    const sunLight = new THREE.DirectionalLight(0xffdfb7, 2.35);
+    const sunLight = new THREE.DirectionalLight(cold ? 0xffe9d2 : 0xffdfb7, cold ? 2.25 : 2.35);
     sunLight.position.set(-85, 115, -55);
     sunLight.target.position.set(0, 0, 0);
     sunLight.castShadow = true;
@@ -543,7 +573,7 @@ export class Level {
     sunLight.shadow.camera.far = 320;
     sunLight.shadow.bias = -0.00035;
     sunLight.shadow.normalBias = 0.035;
-    this.scene.add(sunLight, sunLight.target);
+    this.root.add(sunLight, sunLight.target);
     this.sunLight = sunLight;
 
     // Outer terrain with a hole under the playable map.
@@ -554,10 +584,10 @@ export class Level {
     shape.holes.push(hole);
     const terrainGeo = new THREE.ShapeGeometry(shape);
     terrainGeo.rotateX(-Math.PI / 2);
-    const terrain = new THREE.Mesh(terrainGeo, new THREE.MeshStandardMaterial({ color: 0x68734c, roughness: 1 }));
+    const terrain = new THREE.Mesh(terrainGeo, new THREE.MeshStandardMaterial({ color: cold ? 0x7b8882 : 0x68734c, roughness: 1 }));
     terrain.position.y = -0.28;
     terrain.receiveShadow = true;
-    this.scene.add(terrain);
+    this.root.add(terrain);
 
     this.buildScenery();
     this.buildClouds();
@@ -692,7 +722,7 @@ export class Level {
   buildClouds() {
     const r = rng(7331);
     this.cloudGroup = new THREE.Group();
-    const mat = new THREE.MeshStandardMaterial({ color: 0xf2e2cf, roughness: 1, flatShading: true, fog: false, transparent: true, opacity: 0.92 });
+    const mat = new THREE.MeshStandardMaterial({ color: this.mapId === 'koth' ? 0xe2e6e7 : 0xf2e2cf, roughness: 1, flatShading: true, fog: false, transparent: true, opacity: 0.92 });
     for (let i = 0; i < 9; i++) {
       const c = new THREE.Group();
       const parts = 3 + Math.floor(r() * 3);
@@ -1072,7 +1102,7 @@ export class Level {
     // Team-colored interior glow lights (basement) — a small number, no shadows.
     const intelLight = new THREE.PointLight(S > 0 ? 0xffb07a : 0x95c2ff, 13, 16, 2);
     intelLight.position.set(0, -0.9, S * 50.5);
-    this.scene.add(intelLight);
+    this.root.add(intelLight);
     this.lights.push({ light: intelLight, base: 13, phase: S * 1.7 });
 
     // Spawn points and flag data.
@@ -1180,8 +1210,260 @@ export class Level {
 
     const tunnelLight = new THREE.PointLight(0x9fcd89, 12, 18, 2);
     tunnelLight.position.set(0, -4.75, 0);
-    this.scene.add(tunnelLight);
+    this.root.add(tunnelLight);
     this.lights.push({ light: tunnelLight, base: 12, phase: 2.9 });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Second map: Mountain Pass (King of the Hill arena)
+  // ---------------------------------------------------------------------------
+
+  buildArenaMap() {
+    // Snow field covering the playable bowl (and the terrain cut-out edge).
+    this.addFloorBox(-36, 36, -64, 64, 0, 'snow', 0.8);
+
+    // Trampled paths from both spawns toward the hill and the side decks.
+    for (const S of [-1, 1]) {
+      const z0 = Math.min(S * 31.8, S * 15);
+      const z1 = Math.max(S * 31.8, S * 15);
+      this.boxVisual(-3.0, 3.0, 0, 0.026, z0, z1, 'path');
+      const cz0 = Math.min(S * 27.0, S * 29.2);
+      const cz1 = Math.max(S * 27.0, S * 29.2);
+      this.boxVisual(-10.5, 10.5, 0, 0.021, cz0, cz1, 'path');
+      for (const side of [-1, 1]) {
+        const x = side * 20;
+        this.boxVisual(x - 1.7, x + 1.7, 0, 0.021, Math.min(S * 25.5, S * 29), Math.max(S * 25.5, S * 29), 'path');
+      }
+    }
+
+    // High invisible fences keep rockets and jumpers inside the playable bowl,
+    // while the visible stone walls stay low enough to show the mountain sky.
+    for (const side of [-1, 1]) {
+      this.addWallBox(side * 28, side * 29, 0, 28, -45, 45, 'stoneDark', { visual: false });
+      this.addWallBox(-29, 29, 0, 28, side * 44, side * 45, 'stoneDark', { visual: false });
+      this.addWallBox(side * 28, side * 28.8, 0, 5.7, -44, 44, 'stoneDark');
+      this.addWallBox(-28.8, 28.8, 0, 5.7, side * 44, side * 44.8, 'stoneDark');
+      // Snow-covered crowns on the cliff walls.
+      this.boxVisual(side * 27.7, side * 29.1, 5.7, 6.04, -44, 44, 'snow');
+      this.boxVisual(-29.1, 29.1, 5.7, 6.04, side * 43.7, side * 45.1, 'snow');
+      // Simple stone crenellations.
+      for (let z = -40; z <= 40; z += 8) {
+        this.boxVisual(side * 28.0, side * 28.8, 6.04, 6.9, z - 1.2, z + 1.2, 'stone');
+      }
+      for (let x = -26; x <= 26; x += 8) {
+        this.boxVisual(x - 1.2, x + 1.2, 6.04, 6.9, side * 44.0, side * 44.8, 'stone');
+      }
+    }
+
+    // Central hill plateau.
+    this.addFloorBox(-9, 9, -9, 9, 2.2, 'stoneLight', 2.2);
+    this.boxVisual(-7.6, 7.6, 2.21, 2.226, -7.6, 7.6, 'snow');
+    // North and south ramps.
+    this.addRamp({ x0: -4, x1: 4, z0: 8, z1: 15, y0: 2.2, y1: 0, baseY: 0, material: 'stone' });
+    this.addRamp({ x0: -4, x1: 4, z0: -15, z1: -8, y0: 0, y1: 2.2, baseY: 0, material: 'stone' });
+    // East and west stairways (eight solid steps each) so the hill can be
+    // flanked without forcing every push through the same ramps.
+    const stepH = 2.2 / 9;
+    for (const side of [-1, 1]) {
+      for (let i = 0; i < 8; i++) {
+        const xa = 9 + i * 0.8;
+        const xb = xa + 0.8;
+        const top = 2.2 - (i + 1) * stepH;
+        this.addFloorBox(side * xa, side * xb, -3, 3, top, 'stone', top);
+      }
+    }
+
+    // Side sniper decks and their ramps, one per team on each side.
+    for (const team of ['blue', 'red']) {
+      const S = TEAMS[team].sign;
+      const p = teamPrefix(S);
+      const yaw = S > 0 ? 0 : Math.PI;
+      const zFront = S * 31.8;
+      const zBack = S * 44;
+      const zMin = Math.min(zBack, zFront);
+      const zMax = Math.max(zBack, zFront);
+
+      // Spawn building: side walls, front wall with a central doorway, and a
+      // snow-covered roof. The rear side uses the mountain wall.
+      this.addWallBox(-11.5, -11, 0, 4.1, zMin, zMax, 'wall');
+      this.addWallBox(11, 11.5, 0, 4.1, zMin, zMax, 'wall');
+      const f0 = Math.min(S * 31.8, S * 32.2);
+      const f1 = Math.max(S * 31.8, S * 32.2);
+      this.addWallBox(-11.5, -3, 0, 4.1, f0, f1, 'wallDark');
+      this.addWallBox(3, 11.5, 0, 4.1, f0, f1, 'wallDark');
+      this.addWallBox(-3, 3, 3.0, 4.1, f0, f1, 'wallDark');
+      this.addCeilingBox(-11.5, 11.5, zMin, zMax, 4.1, 'snow', 0.35);
+      // Team-colored door frame and banners facing the arena.
+      const bannerMat = team === 'red' ? 'banner_red' : 'banner_blue';
+      const bz0 = Math.min(S * 31.82, S * 31.9);
+      const bz1 = Math.max(S * 31.82, S * 31.9);
+      this.boxVisual(-10, -8.2, 1.3, 3.4, bz0, bz1, bannerMat);
+      this.boxVisual(8.2, 10, 1.3, 3.4, bz0, bz1, bannerMat);
+      this.boxVisual(-3.5, -3.0, 0, 3.0, bz0, bz1, bannerMat);
+      this.boxVisual(3.0, 3.5, 0, 3.0, bz0, bz1, bannerMat);
+      this.boxVisual(-1.5, 1.5, 3.35, 3.95, bz0, bz1, bannerMat);
+      // Warm interior lamp.
+      const lamp = new THREE.PointLight(team === 'blue' ? 0x9dbfff : 0xffb391, 3.2, 15, 2);
+      lamp.position.set(0, 3.4, S * 37.5);
+      this.root.add(lamp);
+      this.lights.push({ light: lamp, base: 3.2, phase: S * 1.4 });
+      // Spawn points and resupply room.
+      for (const x of [-7, 0, 7]) {
+        for (const zAbs of [36.4, 39.1, 41.7]) {
+          this.spawnPoints[team].push({ x, y: 0, z: S * zAbs, yaw });
+        }
+      }
+      this.spawnRooms[team] = { x0: -11, x1: 11, z0: Math.min(S * 32.2, S * 43.8), z1: Math.max(S * 32.2, S * 43.8) };
+
+      // Engineer and sniper reference spots used by bot AI.
+      this.engineerSpots[team] = [
+        new THREE.Vector3(-5, 0, S * 28.8),
+        new THREE.Vector3(5, 0, S * 28.8),
+        new THREE.Vector3(-5, 0, S * 24),
+        new THREE.Vector3(5, 0, S * 24),
+        new THREE.Vector3(0, 0, S * 21),
+      ];
+      this.sniperSpots[team] = [
+        new THREE.Vector3(-20, 2.4, S * 16),
+        new THREE.Vector3(20, 2.4, S * 16),
+        new THREE.Vector3(0, 2.2, 0),
+      ];
+
+      // Two elevated sniper decks per team.
+      for (const side of [-1, 1]) {
+        const x = side * 20;
+        const zTop = S * 18;
+        const zLow = S * 14;
+        const zRampBottom = S * 26;
+        this.addFloorBox(x - 2, x + 2, Math.min(zTop, zLow), Math.max(zTop, zLow), 2.4, 'woodLight', 2.4);
+        this.addRamp({ x0: x - 2, x1: x + 2, z0: zTop, z1: zRampBottom, y0: 2.4, y1: 0, baseY: 0, material: 'wood' });
+        // Snow on the deck floor and a low parapet on the two open sides.
+        this.boxVisual(x - 1.8, x + 1.8, 2.41, 2.425, Math.min(zTop, zLow) + 0.2, Math.max(zTop, zLow) - 0.2, 'snow');
+        this.addWallBox(x - 2, x + 2, 2.4, 3.25, Math.min(zLow, zTop), Math.min(zLow, zTop) + 0.2, 'wood');
+      }
+    }
+
+    // Crate and stone cover: plateau corners plus ground positions on the
+    // approach lanes. Keep nav node corridors clear.
+    const crate = (x, z, y, size, material) => this.addWallBox(
+      x - size / 2, x + size / 2, y, y + size, z - size / 2, z + size / 2, material,
+    );
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        crate(sx * 7.1, sz * 7.1, 2.2, 1.2, 'wood');
+        crate(sx * 14, sz * 10, 0, 1.8, 'stoneDark');
+      }
+    }
+    crate(-11.5, 0, 0, 1.5, 'wood');
+    crate(11.5, 0, 0, 1.5, 'wood');
+
+    // Koth point data for Match.
+    this.kothPoint = { x: 0, y: 2.2, z: 0, r: 6.3 };
+  }
+
+  buildArenaNav() {
+    const nav = this.nav;
+    const add = (id, x, y, z, type = 'path') => nav.add(id, x, y, z, type);
+
+    // Central hill and its four approaches.
+    add('koth_point', 0, 2.2, 0, 'point');
+    add('koth_center_n', 0, 2.2, 5, 'point');
+    add('koth_center_s', 0, 2.2, -5, 'point');
+    add('koth_center_l', -5, 2.2, 0, 'point');
+    add('koth_center_r', 5, 2.2, 0, 'point');
+    for (const id of ['koth_center_n', 'koth_center_s', 'koth_center_l', 'koth_center_r']) nav.edge('koth_point', id);
+    nav.edge('koth_center_n', 'koth_center_l');
+    nav.edge('koth_center_n', 'koth_center_r');
+    nav.edge('koth_center_s', 'koth_center_l');
+    nav.edge('koth_center_s', 'koth_center_r');
+
+    add('koth_ramp_n_top', 0, 2.2, 8, 'ramp');
+    add('koth_ramp_n_mid', 0, 1.1, 11.5, 'ramp');
+    add('koth_ramp_n_bot', 0, 0, 15, 'ramp');
+    add('koth_ramp_s_top', 0, 2.2, -8, 'ramp');
+    add('koth_ramp_s_mid', 0, 1.1, -11.5, 'ramp');
+    add('koth_ramp_s_bot', 0, 0, -15, 'ramp');
+    nav.chain(['koth_ramp_n_bot', 'koth_ramp_n_mid', 'koth_ramp_n_top']);
+    nav.chain(['koth_ramp_s_bot', 'koth_ramp_s_mid', 'koth_ramp_s_top']);
+    nav.edge('koth_ramp_n_top', 'koth_center_n');
+    nav.edge('koth_ramp_s_top', 'koth_center_s');
+
+    // Side stairs nav nodes (visual stairs are usable by people; bots can also
+    // route over them when following a player who took the flank).
+    add('koth_stair_e_top', 9.7, 1.96, 0, 'path');
+    add('koth_stair_e_mid', 12.1, 0.98, 0, 'path');
+    add('koth_stair_e_bot', 15.2, 0, 0, 'path');
+    add('koth_stair_w_top', -9.7, 1.96, 0, 'path');
+    add('koth_stair_w_mid', -12.1, 0.98, 0, 'path');
+    add('koth_stair_w_bot', -15.2, 0, 0, 'path');
+    nav.chain(['koth_center_r', 'koth_stair_e_top', 'koth_stair_e_mid', 'koth_stair_e_bot']);
+    nav.chain(['koth_center_l', 'koth_stair_w_top', 'koth_stair_w_mid', 'koth_stair_w_bot']);
+
+    for (const team of ['blue', 'red']) {
+      const S = TEAMS[team].sign;
+      const p = teamPrefix(S);
+      const z = (v) => S * v;
+      const n = (name, x, y, zz, type = 'path') => {
+        add(`${p}_${name}`, x, y, zz, type);
+        return `${p}_${name}`;
+      };
+      const spL = n('spawn_l', -7, 0, z(38), 'spawn');
+      const spM = n('spawn', 0, 0, z(38), 'spawn');
+      const spR = n('spawn_r', 7, 0, z(38), 'spawn');
+      const spDoor = n('spawn_door', 0, 0, z(31), 'spawn');
+      nav.chain([spL, spM, spR]);
+      nav.edge(spL, spDoor);
+      nav.edge(spM, spDoor);
+      nav.edge(spR, spDoor);
+
+      const courtBack = n('court_back', 0, 0, z(29.5), 'court');
+      const courtMid = n('court_mid', 0, 0, z(24), 'court');
+      const courtL = n('court_l', -11, 0, z(28), 'court');
+      const courtR = n('court_r', 11, 0, z(28), 'court');
+      const approach = n('approach', 0, 0, z(19), 'path');
+      nav.chain([spDoor, courtBack, courtMid, approach]);
+      nav.edge(courtBack, courtL);
+      nav.edge(courtBack, courtR);
+      nav.edge(courtL, courtMid);
+      nav.edge(courtR, courtMid);
+      nav.edge(approach, S > 0 ? 'koth_ramp_n_bot' : 'koth_ramp_s_bot');
+
+      // Elevated sniper decks.
+      for (const side of [-1, 1]) {
+        const key = side > 0 ? 'r' : 'l';
+        const bot = n(`deck_${key}_bot`, side * 20, 0, z(26));
+        const mid = n(`deck_${key}_mid`, side * 20, 1.2, z(22));
+        const top = n(`battle_deck_${key}`, side * 20, 2.4, z(16), 'spot');
+        nav.chain([bot, mid, top]);
+        nav.edge(side > 0 ? courtR : courtL, bot);
+      }
+
+      // Bot reference nodes that do not need to be physically on the point.
+      add(`${p}_ramp_top_l`, -4, 2.2, z(9), 'spot');
+      nav.edge(`${p}_ramp_top_l`, S > 0 ? 'koth_ramp_n_top' : 'koth_ramp_s_top');
+      nav.edge(`${p}_ramp_top_l`, S > 0 ? 'koth_center_n' : 'koth_center_s');
+    }
+
+    this.kothPointNodes = ['koth_center_l', 'koth_center_r', 'koth_center_n', 'koth_center_s', 'koth_point'];
+  }
+
+  buildArenaPickups() {
+    const add = (kind, size, x, y, z) => {
+      this.pickups.push({
+        id: `pickup_${kind}_${size}_${this.pickups.length}`,
+        kind, size, x, y, z, respawn: 0,
+      });
+    };
+    add('health', 'small', 0, 0, -19);
+    add('ammo', 'small', 0, 0, 19);
+    add('health', 'small', -20, 2.4, -16);
+    add('ammo', 'small', 20, 2.4, 16);
+    add('health', 'small', -20, 2.4, 16);
+    add('ammo', 'small', 20, 2.4, -16);
+    add('health', 'medium', -16, 0, -8);
+    add('ammo', 'medium', 16, 0, 8);
+    add('health', 'medium', -8, 0, -29);
+    add('ammo', 'medium', 8, 0, 29);
   }
 
   buildBounds() {
@@ -1382,6 +1664,7 @@ export class Level {
       this.root.add(mesh);
     }
     this.batches.clear();
+    if (this.mapId === 'koth') return;
 
     // Water.
     const nx = 34, nz = 14;
@@ -1452,10 +1735,15 @@ export class Level {
   }
 
   dispose() {
+    this.scene.remove(this.root);
     this.root.traverse((o) => {
       if (o.isMesh) {
         o.geometry?.dispose();
+        if (Array.isArray(o.material)) o.material.forEach((m) => m.dispose?.());
+        else o.material?.dispose?.();
       }
     });
+    if (this.scene.fog === this.fog) this.scene.fog = null;
+    this.lights = [];
   }
 }

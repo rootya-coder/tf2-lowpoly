@@ -30,6 +30,17 @@ export const TEAMS = {
 };
 
 export const TEAM_KEYS = ['blue', 'red'];
+
+export const GAME_MODES = {
+  ctf: {
+    key: 'ctf', name: 'Захват разведданных', short: 'CTF', mapId: 'twoforts', mapName: 'Два форта',
+    announce: 'Захватите разведданные врага — до трёх захватов',
+  },
+  koth: {
+    key: 'koth', name: 'Король горы', short: 'KOTH', mapId: 'koth', mapName: 'Перевал',
+    announce: 'Удерживайте центральную точку — владеющая ею команда набирает очки',
+  },
+};
 export const ENEMY_TEAM = { blue: 'red', red: 'blue' };
 
 export const CLASS_ORDER = ['scout', 'soldier', 'pyro', 'demoman', 'heavy', 'engineer', 'medic', 'sniper', 'spy'];
@@ -287,6 +298,8 @@ export const MATCH = {
   botRespawnTime: 5,
   maxPlayersOnline: 18,
   pickupRespawn: 12,
+  kothCaptureTime: 7,
+  kothScoreLimit: 60,
 };
 
 // A small Russian nick-name pool used when the player leaves the nick empty or asks for a random one.

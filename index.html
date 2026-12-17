@@ -19,7 +19,7 @@
     </div>
     <p class="boot__eyebrow">LOW POLY FAN PROJECT</p>
     <h1>TF2<span>LOW POLY</span></h1>
-    <p class="boot__status" id="boot-status">Собираем два форта…</p>
+    <p class="boot__status" id="boot-status">Собираем карту…</p>
     <div class="boot__bar"><i id="boot-bar"></i></div>
   </div>
 
@@ -36,14 +36,14 @@
           <span><i class="dot dot--red"></i> RED</span>
           <span><i class="dot dot--blue"></i> BLU</span>
           <span class="landing__meta-sep">/</span>
-          <span>2FORT‑STYLE</span>
+          <span>CTF / KOTH</span>
         </div>
       </header>
 
       <main class="landing__main">
         <section class="start-panel">
           <p class="eyebrow"><span>01</span> СТАРТ</p>
-          <h1 class="hero-title">Два форта.<br>Девять классов.<br><em>Один мост.</em></h1>
+          <h1 class="hero-title"><span id="hero-map">Два форта.</span><br>Девять классов.<br><em id="hero-line">Один мост.</em></h1>
           <p class="hero-lede">Низкополигональный шутер по мотивам Team Fortress 2. Без установки, без аккаунта, без загрузок. Введите ник, выберите класс — и в бой.</p>
 
           <div class="form-row">
@@ -62,6 +62,13 @@
             <div class="team-toggle" id="team-toggle" role="group" aria-label="Команда">
               <button type="button" data-team="blue" class="team-btn team-btn--blue is-active"><i></i> Синие</button>
               <button type="button" data-team="red" class="team-btn team-btn--red"><i></i> Красные</button>
+            </div>
+          </div>
+          <div class="form-row">
+            <span class="label">Режим и карта</span>
+            <div class="team-toggle mode-toggle" id="mode-toggle" role="group" aria-label="Режим игры">
+              <button type="button" data-mode="ctf" class="team-btn mode-btn is-active">Захват разведки</button>
+              <button type="button" data-mode="koth" class="team-btn mode-btn">Король горы</button>
             </div>
           </div>
 
@@ -85,8 +92,10 @@
             <span><kbd>ПКМ</kbd> способность</span>
             <span><kbd>B</kbd> постройки / маскировка</span>
             <span><kbd>R</kbd> перезарядка</span>
+            <span><kbd>Enter</kbd> чат</span><span><kbd>V</kbd> быстрые фразы</span><span><kbd>Z</kbd> приказ ботам</span>
           </div>
           <button id="open-settings-landing" class="text-btn" type="button">Настройки управления</button>
+          <button id="open-history-landing" class="text-btn" type="button">История матчей</button>
           <p class="touch-note">Играйте на компьютере: нужны клавиатура и мышь.</p>
         </section>
 
@@ -160,7 +169,7 @@
       <div class="modal__panel modal__panel--loading">
         <div class="spinner" aria-hidden="true"></div>
         <p class="eyebrow"><span>СЕКУНДУ</span></p>
-        <h2 id="loading-text">Собираем два форта…</h2>
+        <h2 id="loading-text">Собираем карту…</h2>
         <p class="modal__lede" id="loading-sub">Готовим классы, оружие и разведданные.</p>
       </div>
     </div>
@@ -186,12 +195,19 @@
           </div>
           <div class="objective__center">
             <div class="objective__label" id="objective-label">ЗАХВАТИТЕ РАЗВЕДДАННЫЕ</div>
-            <div class="objective__intel">
+            <div class="objective__intel" id="objective-intel">
               <span class="intel-pip intel-pip--blue" id="intel-blue">синие</span>
               <span class="intel-vs">×</span>
               <span class="intel-pip intel-pip--red" id="intel-red">красные</span>
             </div>
-            <div class="score-goal">до <b id="score-goal">3</b> захватов</div>
+            <div class="koth-objective hidden" id="koth-objective">
+              <div class="koth-objective__head">
+                <span id="koth-status">ТОЧКА НЕЙТРАЛЬНА</span>
+                <span id="koth-progress"></span>
+              </div>
+              <div class="koth-objective__bar"><i id="koth-bar"></i></div>
+            </div>
+            <div class="score-goal">до <b id="score-goal">3</b> <span id="score-goal-unit">захватов</span></div>
           </div>
           <div class="score-chip score-chip--red">
             <span class="score-chip__score" id="score-red">0</span>
@@ -206,6 +222,26 @@
 
       <div id="announce" class="announce" aria-live="polite"></div>
       <div id="killfeed" class="killfeed" aria-live="polite"></div>
+
+      <div id="chat-panel" class="chat-panel hidden" aria-live="polite">
+        <div id="chat-log" class="chat-log"></div>
+        <div id="chat-input-row" class="chat-input-row hidden">
+          <button id="chat-channel" class="chat-channel" type="button" title="Переключить канал (Tab)">КОМАНДА</button>
+          <input id="chat-input" class="chat-input" type="text" maxlength="160" autocomplete="off" spellcheck="false" placeholder="Сообщение команде…" aria-label="Сообщение в чат">
+          <span class="chat-input-hint"><kbd>Enter</kbd> отправить · <kbd>Tab</kbd> канал</span>
+        </div>
+      </div>
+
+      <div id="radial" class="radial hidden" aria-hidden="true">
+        <div class="radial__hub">
+          <span id="radial-title" class="radial__title"></span>
+          <small id="radial-hint" class="radial__hint"></small>
+        </div>
+        <div class="radial__item radial__item--up" data-radial="0"><kbd>1</kbd><span></span></div>
+        <div class="radial__item radial__item--right" data-radial="1"><kbd>2</kbd><span></span></div>
+        <div class="radial__item radial__item--down" data-radial="2"><kbd>3</kbd><span></span></div>
+        <div class="radial__item radial__item--left" data-radial="3"><kbd>4</kbd><span></span></div>
+      </div>
 
       <div id="crosshair" class="crosshair" aria-hidden="true">
         <i></i><i></i><i></i><i></i><b></b>
@@ -302,7 +338,7 @@
           <button id="leave-btn" class="btn btn--danger btn--sm" type="button">ВЫЙТИ В МЕНЮ</button>
         </div>
         <div class="pause-panel__help">
-          <span><kbd>WASD</kbd> движение</span><span><kbd>Space</kbd> прыжок</span><span><kbd>C</kbd> присесть</span><span><kbd>B</kbd> постройки / маскировка</span>
+          <span><kbd>WASD</kbd> движение</span><span><kbd>Space</kbd> прыжок</span><span><kbd>C</kbd> присесть</span><span><kbd>B</kbd> постройки / маскировка</span><span><kbd>Enter</kbd> чат</span><span><kbd>V</kbd> быстрые фразы</span><span><kbd>Z</kbd> приказ ботам</span>
         </div>
       </div>
     </section>
@@ -315,9 +351,21 @@
         <h2 id="end-title">Победа синих</h2>
         <p class="end-panel__score" id="end-score">3 : 0</p>
         <p class="end-panel__sub" id="end-sub"></p>
+        <div id="end-local" class="end-local hidden">
+          <div class="end-local__head">
+            <div>
+              <p class="eyebrow"><span>ВАША ИГРА</span></p>
+              <h3 id="end-local-class">Солдат</h3>
+            </div>
+            <p class="end-local__line" id="end-local-line"></p>
+          </div>
+          <div id="end-local-stats" class="end-local-stats"></div>
+        </div>
+        <p class="end-section-title">ЛУЧШИЕ ИГРОКИ</p>
         <div id="end-stats" class="end-stats"></div>
         <div class="end-panel__buttons">
           <button id="end-again-btn" class="btn btn--primary hidden" type="button">ЕЩЁ РАЗ</button>
+          <button id="end-history-btn" class="btn btn--ghost" type="button">ИСТОРИЯ</button>
           <button id="end-menu-btn" class="btn btn--ghost" type="button">В МЕНЮ</button>
         </div>
       </div>
@@ -378,6 +426,17 @@
         </label>
         <p class="settings-note">Настройки сохраняются в браузере. Для игры нужны клавиатура и мышь — мобильные экраны не поддерживаются.</p>
         <button id="settings-done" class="btn btn--primary btn--sm" type="button">ГОТОВО</button>
+      </div>
+    </div>
+
+    <div id="history-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="history-title">
+      <div class="modal__backdrop" data-close="history"></div>
+      <div class="modal__panel modal__panel--history">
+        <button class="modal__close" type="button" data-close="history" aria-label="Закрыть">×</button>
+        <p class="eyebrow"><span>АРХИВ</span> ИСТОРИЯ МАТЧЕЙ</p>
+        <h2 id="history-title">Последние матчи</h2>
+        <div id="history-list" class="history-list"></div>
+        <p class="settings-note">История хранится только в этом браузере.</p>
       </div>
     </div>
 

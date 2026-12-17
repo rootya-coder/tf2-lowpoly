@@ -71,7 +71,7 @@ export class Network {
   // MQTT broker; production uses the public relays above).
   static relays = DEFAULT_RELAYS;
 
-  constructor({ mode = 'host', roomCode, name = '', cls = '', team = '' } = {}) {
+  constructor({ mode = 'host', roomCode, name = '', cls = '', team = '', gameMode = 'ctf' } = {}) {
     this.mode = mode;
     this.relays = (Network.relays && Network.relays.length ? Network.relays : DEFAULT_RELAYS).slice();
     this.roomCode = mode === 'host' ? '' : normalizeRoomCode(roomCode);
@@ -89,6 +89,7 @@ export class Network {
     this.hostName = String(name || 'Хост').slice(0, 32);
     this.hostCls = cls || '';
     this.hostTeam = team || '';
+    this.hostMode = gameMode === 'koth' ? 'koth' : 'ctf';
     this.lobbyHumans = 1;
     this._lobbyTimer = null;
 
@@ -96,6 +97,7 @@ export class Network {
     this.onWorld = null;
     this.onDirect = null;
     this.onFx = null;
+    this.onChat = null;
     this.onStatus = null;
     this._connectResolve = null;
     this._connectReject = null;
@@ -281,6 +283,7 @@ export class Network {
       host: this.hostName,
       cls: this.hostCls,
       team: this.hostTeam,
+      mode: this.hostMode,
       humans: this.lobbyHumans,
       max: MAX_HUMANS,
       relay: this.relay?.key || '',
@@ -368,7 +371,7 @@ export class Network {
       client,
       connect: () => {
         if (this._connectFinished) return;
-        client.subscribe([`${base}/world`, `${base}/direct`, `${base}/fx`], { qos: 0 }, (err) => {
+        client.subscribe([`${base}/world`, `${base}/direct`, `${base}/fx`, `${base}/chat`], { qos: 0 }, (err) => {
           if (err && !this._connectFinished) {
             this.lastError = err.message;
           }
@@ -449,6 +452,10 @@ export class Network {
     if (topic === `${base}/fx`) {
       if (data.from === this.selfId) return;
       this.onFx?.(data);
+      return;
+    }
+    if (topic === `${base}/chat`) {
+      this.onChat?.(data);
     }
   }
 
@@ -499,6 +506,11 @@ export class Network {
   sendFx(payload) {
     if (!this.client || !this.connected) return;
     this.client.publish(`${this.base}/fx`, JSON.stringify({ ...payload, from: this.selfId }), { qos: 0 });
+  }
+
+  sendChat(payload) {
+    if (this.mode !== 'host' || !this.client || !this.connected) return;
+    this.client.publish(`${this.base}/chat`, JSON.stringify(payload), { qos: 0 });
   }
 
   close({ announce = false } = {}) {
@@ -637,6 +649,7 @@ export class Lobby {
       host: String(data.host || 'Хост').slice(0, 32),
       cls: String(data.cls || ''),
       team: String(data.team || ''),
+      mode: data.mode === 'koth' ? 'koth' : 'ctf',
       humans,
       max,
       relay: relay.key,
@@ -644,7 +657,7 @@ export class Lobby {
       seenAt: performance.now(),
     };
     const prev = this.rooms.get(code);
-    const changed = !prev || prev.host !== room.host || prev.cls !== room.cls || prev.team !== room.team || prev.humans !== room.humans || prev.max !== room.max || prev.relay !== room.relay;
+    const changed = !prev || prev.host !== room.host || prev.cls !== room.cls || prev.team !== room.team || prev.mode !== room.mode || prev.humans !== room.humans || prev.max !== room.max || prev.relay !== room.relay;
     this.rooms.set(code, room);
     if (changed) this._emit();
   }

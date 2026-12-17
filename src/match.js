@@ -21,6 +21,9 @@ const VIEWMODEL_FOV = 52;
 const AMMO_PICKUP_FRACTION = { small: 0.25, medium: 0.5, large: 1.0 };
 const HEALTH_PICKUP_AMOUNT = { small: 25, medium: 50, large: 100 };
 const SPAWN_SAFE_TIME = 1.0;
+const CHAT_MAX_LENGTH = 160;
+const BOT_ORDER_MS = 60000;
+const DOMINATION_KILLS = 4;
 
 // Per-weapon first-person placement. The weapon models are authored with the
 // grip at the origin and the muzzle pointing down -Z.
@@ -81,6 +84,10 @@ export class Match {
     this.audio = opts.audio;
     this.input = opts.input || new InputState();
     this.settings = opts.settings || { sensitivity: 0.0024, fov: BASE_FOV, volume: 0.65 };
+    this.gameMode = opts.gameMode === 'koth' ? 'koth' : 'ctf';
+    this.koth = null;
+    this.kothModel = null;
+    this.kothVisual = null;
     this.online = opts.online || null; // {net, mode:'host'|'client', roomCode}
     this.isOnline = !!this.online;
     this.isHost = !this.online || this.online.mode === 'host';
@@ -108,6 +115,9 @@ export class Match {
     this.remoteSeen = new Map();
 
     this.flags = {};
+    this.botOrders = { blue: null, red: null };
+    this.pairKills = new Map();
+    this.dominationPairs = new Set();
     this.flagModels = {};
     this.flagMarkers = {};
     this.pickups = [];
@@ -150,7 +160,8 @@ export class Match {
 
     this.initViewmodel();
     this.buildingSystem = new BuildingSystem(this);
-    this.initFlags();
+    if (this.gameMode === 'koth') this.initKoth();
+    else this.initFlags();
     this.initPickups();
 
     // local human
@@ -404,6 +415,45 @@ export class Match {
     }
   }
 
+  initKoth() {
+    const p = this.level.kothPoint || { x: 0, y: 0, z: 0, r: 6.3 };
+    this.kothPoint = p;
+    this.koth = {
+      owner: null,
+      capturingTeam: null,
+      progress: 0,
+      contested: false,
+      accum: { blue: 0, red: 0 },
+    };
+    const group = new THREE.Group();
+    group.name = 'KothPoint';
+    group.position.set(p.x, p.y + 0.012, p.z);
+    const baseMat = new THREE.MeshStandardMaterial({ color: 0x343a39, roughness: 0.82, metalness: 0.25, flatShading: true });
+    const ringMat = new THREE.MeshBasicMaterial({ color: 0xe2c07a, transparent: true, opacity: 0.9 });
+    const beamMat = new THREE.MeshBasicMaterial({
+      color: 0xe2c07a, transparent: true, opacity: 0.16, depthWrite: false,
+      blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+    });
+    const coreMat = new THREE.MeshStandardMaterial({
+      color: 0xe2c07a, emissive: 0xe2c07a, emissiveIntensity: 1.1, roughness: 0.45, metalness: 0.1, flatShading: true,
+    });
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(1.75, 2.05, 0.18, 12), baseMat);
+    base.position.y = 0.09;
+    base.receiveShadow = true;
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(1.6, 0.075, 4, 20), ringMat);
+    ring.rotation.x = Math.PI / 2;
+    ring.position.y = 0.25;
+    const beam = new THREE.Mesh(new THREE.CylinderGeometry(1.42, 1.42, 5.8, 18, 1, true), beamMat);
+    beam.position.y = 3.05;
+    beam.renderOrder = 2;
+    const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.5, 0), coreMat);
+    core.position.y = 2.15;
+    group.add(base, ring, beam, core);
+    this.kothModel = group;
+    this.kothVisual = { group, ring, ringMat, beam, beamMat, core, coreMat };
+    this.group.add(group);
+  }
+
   initPickups() {
     this.pickupMeshes = [];
     for (const spec of this.level.pickups) {
@@ -413,6 +463,93 @@ export class Match {
       this.pickups.push(p);
       this.pickupMeshes.push(model);
     }
+  }
+
+  updateKoth(dt) {
+    if (!this.authority || this.phase !== 'playing' || !this.koth || !this.kothPoint) return;
+    const p = this.kothPoint;
+    const state = this.koth;
+    const counts = { blue: 0, red: 0 };
+    for (const a of this.actorList) {
+      if (!a.alive) continue;
+      const dx = a.pos.x - p.x, dz = a.pos.z - p.z;
+      if (dx * dx + dz * dz > p.r * p.r) continue;
+      if (a.pos.y < p.y - 0.9 || a.pos.y > p.y + 2.8) continue;
+      counts[a.team]++;
+    }
+    const contested = counts.blue > 0 && counts.red > 0;
+    state.contested = contested;
+    const capTeam = !contested && counts.blue > 0 && counts.red === 0 ? 'blue'
+      : !contested && counts.red > 0 && counts.blue === 0 ? 'red' : null;
+    if (capTeam && state.owner !== capTeam) {
+      if (state.capturingTeam !== capTeam) {
+        state.capturingTeam = capTeam;
+        state.progress = 0;
+      }
+      state.progress = Math.min(1, state.progress + dt / MATCH.kothCaptureTime);
+      if (state.progress >= 1) {
+        state.owner = capTeam;
+        state.capturingTeam = null;
+        state.progress = 0;
+        this.notifyKothCapture(capTeam);
+      }
+    } else if (!contested && capTeam && capTeam === state.owner) {
+      // The owner is standing on the point: wipe any partial enemy capture.
+      state.capturingTeam = null;
+      state.progress = 0;
+    } else if (!contested && !capTeam) {
+      if (state.capturingTeam) {
+        state.progress = Math.max(0, state.progress - dt * 0.45 / MATCH.kothCaptureTime);
+        if (state.progress <= 0) state.capturingTeam = null;
+      }
+    }
+    if (state.owner) {
+      state.accum[state.owner] += dt;
+      const whole = Math.floor(state.accum[state.owner]);
+      if (whole >= 1) {
+        state.accum[state.owner] -= whole;
+        this.scores[state.owner] += whole;
+        if (this.scores[state.owner] >= MATCH.kothScoreLimit) this.endRound(state.owner);
+      }
+    }
+  }
+
+  notifyKothCapture(team) {
+    if (!TEAMS[team]) return;
+    this.emit('announce', {
+      text: `${TEAMS[team].name} захватили контрольную точку!`,
+      tone: team,
+      big: true,
+    });
+    this.sfx('capture', { volume: 0.85 });
+    // Credit the local player when they were standing on the point for the
+    // capture. Remote players credit themselves on their own clients.
+    const local = this.local;
+    if (local?.alive && local.team === team && this.kothPoint) {
+      const p = this.kothPoint;
+      const dx = local.pos.x - p.x, dz = local.pos.z - p.z;
+      if (dx * dx + dz * dz <= p.r * p.r) {
+        local.stats.captures = (local.stats.captures || 0) + 1;
+      }
+    }
+  }
+
+  updateKothVisual(dt) {
+    const v = this.kothVisual;
+    if (!v) return;
+    const owner = this.koth?.owner || null;
+    const cap = this.koth?.capturingTeam || null;
+    const color = owner ? TEAMS[owner].color : cap ? TEAMS[cap].color : 0xe2c07a;
+    v.ringMat.color.setHex(color);
+    v.beamMat.color.setHex(color);
+    v.coreMat.color.setHex(color);
+    v.coreMat.emissive.setHex(color);
+    v.ring.rotation.z += dt * 0.9;
+    v.core.rotation.y += dt * 1.4;
+    v.core.rotation.x = Math.sin(this.time * 1.7) * 0.25;
+    v.core.position.y = 2.15 + Math.sin(this.time * 2.3) * 0.14;
+    const pulse = 0.5 + 0.5 * Math.sin(this.time * 3.2);
+    v.beamMat.opacity = owner ? 0.16 + pulse * 0.07 : cap ? 0.08 + pulse * 0.04 : 0.05 + pulse * 0.02;
   }
 
   updateFlags(dt) {
@@ -1161,7 +1298,8 @@ export class Match {
       this.updateProjectiles(dt);
       if (this.authority) {
         this.buildingSystem?.update(dt);
-        this.updateFlags(dt);
+        if (this.gameMode === 'koth') this.updateKoth(dt);
+        else this.updateFlags(dt);
       }
       this.updateSpawnResupply();
       this.updatePickups(dt);
@@ -1175,6 +1313,7 @@ export class Match {
     this.updateActorVisuals(dt);
     this.updateBeams(dt);
     this.updateFlagsVisuals(dt);
+    this.updateKothVisual(dt);
     this.updateGhost(dt);
     // Effects are pooled/timed transient meshes; without this tick tracers,
     // muzzle flashes and debris would stay in the world forever.
@@ -1287,6 +1426,17 @@ export class Match {
     this.actorList.length = 0;
     this.actorMap.clear();
     this.bots.length = 0;
+    if (this.kothModel) {
+      this.group.remove(this.kothModel);
+      this.kothModel.traverse((o) => {
+        if (o.isMesh) {
+          o.geometry?.dispose();
+          o.material?.dispose?.();
+        }
+      });
+      this.kothModel = null;
+      this.kothVisual = null;
+    }
     for (const model of Object.values(this.flagModels)) {
       this.group.remove(model);
       model.traverse((o) => { if (o.isMesh) o.geometry?.dispose(); });
@@ -1523,6 +1673,7 @@ export class Match {
         return false;
       }
       st.clip -= 1;
+      actor.stats.shots = (actor.stats.shots || 0) + 1;
       this.fireProjectile(actor, def, wid);
       actor.nextFire = this.time + def.fireDelay;
       this.breakStealth(actor);
@@ -1536,6 +1687,7 @@ export class Match {
       const cost = (def.fuelPerSec || 12) * (def.fireDelay || 0.05);
       if (st.clip < cost * 0.25) return false;
       st.clip = Math.max(0, st.clip - cost);
+      actor.stats.shots = (actor.stats.shots || 0) + 1;
       this.fireFlame(actor, def, wid);
       actor.nextFire = this.time + def.fireDelay;
       this.breakStealth(actor);
@@ -1546,6 +1698,7 @@ export class Match {
       if (st.clip <= 0) return false;
       if (actor.spin < 0.985) return false;
       st.clip -= 1;
+      actor.stats.shots = (actor.stats.shots || 0) + 1;
       this.fireHitscan(actor, def, wid, { charge: 0 });
       actor.nextFire = this.time + def.fireDelay;
       this.breakStealth(actor);
@@ -1559,6 +1712,7 @@ export class Match {
         return false;
       }
       st.clip -= 1;
+      actor.stats.shots = (actor.stats.shots || 0) + 1;
       const charge = actor.zoom ? actor.sniperCharge : 0;
       this.fireHitscan(actor, def, wid, { charge });
       actor.zoom = false;
@@ -1575,6 +1729,7 @@ export class Match {
       return false;
     }
     st.clip -= 1;
+    actor.stats.shots = (actor.stats.shots || 0) + 1;
     this.fireHitscan(actor, def, wid, { charge: 0 });
     actor.nextFire = this.time + def.fireDelay;
     this.breakStealth(actor);
@@ -1652,7 +1807,10 @@ export class Match {
     const before = target.hp;
     const allowedMax = target.maxHp * 1.5;
     const amount = Math.min(def.healRate * dt, Math.max(0, allowedMax - target.hp));
-    if (amount > 0) this.routeHeal(target, amount, actor);
+    if (amount > 0) {
+      actor.stats.healing = (actor.stats.healing || 0) + amount;
+      this.routeHeal(target, amount, actor);
+    }
     if (actor.uberCharge < 100 && actor.uberTimer <= 0) {
       actor.uberCharge = Math.min(100, actor.uberCharge + def.uberRate * dt);
     }
@@ -2089,6 +2247,7 @@ export class Match {
 
     this.effects.muzzle(muzzle, color, 0.085);
     this.sfx(def.sound, { pos: soundPos, volume: actor.isLocal ? 0.6 : 0.62, id: actor.id });
+    if (actorHits.size || buildingHits.size) actor.stats.hits = (actor.stats.hits || 0) + 1;
     const info = this.attackerInfo(actor);
     const critShot = anyHead && def.type === 'sniper';
     for (const { target, amount, head } of actorHits.values()) {
@@ -2120,6 +2279,7 @@ export class Match {
     const info = this.attackerInfo(actor);
     const afterburn = def.afterburn ? { dps: def.afterburn.dps, duration: def.afterburn.duration } : null;
     let hitAny = false;
+    let hitBuilding = false;
     for (const target of this.actorList) {
       if (!target.alive || target.team === actor.team) continue;
       const tx = target.pos.x - eye.x, ty = target.pos.y + target.height * 0.55 - eye.y, tz = target.pos.z - eye.z;
@@ -2138,8 +2298,10 @@ export class Match {
         if (d > range || d < 0.05) continue;
         if ((tx * dir.x + ty * dir.y + tz * dir.z) / d < cosCone) continue;
         this.routeBuildingDamage(b, tickDamage, info, { weaponId: wid, weapon: def.name });
+        hitBuilding = true;
       }
     }
+    if (hitAny || hitBuilding) actor.stats.hits = (actor.stats.hits || 0) + 1;
     this.spawnFlameVisual(muzzle, dir, range, 3);
     this.effects.muzzle(muzzle, 0xff9a48, 0.07);
     const soundPos = actor.isLocal ? null : eye;
@@ -2369,6 +2531,7 @@ export class Match {
           } else if (best.kind === 'building') {
             this.routeBuildingDamage(best.target, p.def.damage, this.attackerInfo(p.owner), { weaponId: p.weaponId, weapon: p.def.name });
           }
+          if (p.owner?.stats) p.owner.stats.hits = (p.owner.stats.hits || 0) + 1;
           this.effects.impact(best.point, 0x9be4ad, 3);
           if (this.isOnline) this.emitFx({ type: 'shot', weapon: p.weaponId, ox: prev.x, oy: prev.y, oz: prev.z, ex: best.point.x, ey: best.point.y, ez: best.point.z, hit: true, tracer: false, color: 0x9be4ad });
           this.removeProjectile(p);
@@ -2417,6 +2580,7 @@ export class Match {
     }
     if (this.isOnline) this.emitFx({ type: 'explosion', x: pos.x, y: pos.y, z: pos.z, r: radius, color });
     const attackerTeam = p.team;
+    let hitEnemy = false;
 
     // Actors
     for (const target of this.actorList) {
@@ -2453,6 +2617,7 @@ export class Match {
       this.routeDamage(target, dmg, {
         weaponId: p.weaponId, weapon: def.name, explosive: true, direct: isDirect, knock,
       }, info);
+      if (target !== owner) hitEnemy = true;
     }
 
     // Engineer buildings
@@ -2469,8 +2634,10 @@ export class Match {
         this.routeBuildingDamage(b, splashBase * (0.45 + 0.55 * falloff) + (isDirect ? (def.damage || 0) : 0), info, {
           weaponId: p.weaponId, weapon: def.name,
         });
+        hitEnemy = true;
       }
     }
+    if (hitEnemy && owner?.stats) owner.stats.hits = (owner.stats.hits || 0) + 1;
     this.removeProjectile(p);
   }
 
@@ -2611,6 +2778,14 @@ export class Match {
   routeDamage(target, amount, opts, attackerInfo) {
     if (!target) return;
     if (this.phase !== 'playing') return;
+    // Attribute damage to the acting player's own stats. Remote hits are
+    // counted on the shooter's client and sent as requests; each shot passes
+    // through exactly one routeDamage call chain.
+    const attacker = attackerInfo?.id ? this.getActor(attackerInfo.id) : null;
+    if (attacker && target && attacker !== target && target.team !== attacker.team && amount > 0) {
+      const dealt = Math.min(amount, Math.max(0, Number(target.hp) || 0));
+      if (dealt > 0) attacker.stats.damage = (attacker.stats.damage || 0) + dealt;
+    }
     if (this.isClient) {
       if (target === this.local) {
         this.applyDamage(target, amount, attackerInfo, opts || {});
@@ -2707,6 +2882,7 @@ export class Match {
     // who made the kill does so when it receives the death broadcast.
 
     const weapon = opts.weapon || '—';
+    const killEvent = this.registerKillEvent(attackerInfo?.id || null, target.id);
     const feed = {
       killerId: attackerInfo?.id || null,
       killerName: attackerInfo?.name || 'Мир',
@@ -2714,8 +2890,15 @@ export class Match {
       killerTeam: attackerInfo?.team || null,
       victimId: target.id, victimName: target.name, victimCls: target.cls, victimTeam: target.team,
       weapon, headshot: !!opts.headshot, crit: !!opts.crit, backstab: !!opts.backstab,
+      dominating: killEvent.dominating, domination: killEvent.domination, revenge: killEvent.revenge,
+      streak: killEvent.streak,
     };
     this.emit('feed', feed);
+    this.announceKillEvent(killEvent, {
+      killerId: attackerInfo?.id || null, victimId: target.id,
+      killerName: attackerInfo?.name || 'Мир', victimName: target.name,
+      killerTeam: attackerInfo?.team || null,
+    });
     const soundPos = target.isLocal ? null : target.pos;
     this.sfx('death', { pos: soundPos, volume: 0.55, id: target.id });
     this.effects.ring(target.pos.clone().add(new THREE.Vector3(0, 0.08, 0)), TEAMS[target.team].color, 1.5, 0.5);
@@ -2761,11 +2944,18 @@ export class Match {
         this.local.stats.kills = (this.local.stats.kills || 0) + 1;
       }
     }
+    const killEvent = this.registerKillEvent(fx.killerId || null, fx.victimId || null);
     this.emit('feed', {
       killerId: fx.killerId, killerName: fx.killerName, killerCls: fx.killerCls, killerTeam: fx.killerTeam,
       victimId: fx.victimId, victimName: fx.victimName, victimCls: fx.victimCls, victimTeam: fx.victimTeam,
       weapon: fx.weapon || '—', headshot: !!fx.headshot, crit: !!fx.crit, backstab: !!fx.backstab,
-      remote: true,
+      dominating: killEvent.dominating, domination: killEvent.domination, revenge: killEvent.revenge,
+      streak: killEvent.streak, remote: true,
+    });
+    this.announceKillEvent(killEvent, {
+      killerId: fx.killerId || null, victimId: fx.victimId || null,
+      killerName: fx.killerName || 'Мир', victimName: fx.victimName || 'Боец',
+      killerTeam: fx.killerTeam || null,
     });
     if (this.flags) {
       // The host's flag simulation will notice the dead carrier on its next
@@ -2775,6 +2965,174 @@ export class Match {
 
   isAuthority() {
     return this.authority;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Domination, revenge and kill streaks
+  // ---------------------------------------------------------------------------
+
+  registerKillEvent(killerId, victimId) {
+    const result = { domination: false, dominating: false, revenge: false, streak: 0 };
+    const victim = victimId ? this.getActor(victimId) : null;
+    if (victim?.stats) victim.stats.streak = 0;
+    if (!killerId || !victimId || killerId === victimId) return result;
+    const killer = this.getActor(killerId);
+    if (!killer?.stats) return result;
+    const killKey = `${killerId}>${victimId}`;
+    const reverseKey = `${victimId}>${killerId}`;
+    // If the victim was dominating the killer, this kill is revenge and ends
+    // that domination. Any unfinished reverse streak is reset as well.
+    const wasDominated = this.dominationPairs.has(reverseKey);
+    if (wasDominated) this.dominationPairs.delete(reverseKey);
+    this.pairKills.delete(reverseKey);
+    const count = (this.pairKills.get(killKey) || 0) + 1;
+    this.pairKills.set(killKey, count);
+    let newDomination = false;
+    if (count >= DOMINATION_KILLS && !this.dominationPairs.has(killKey)) {
+      this.dominationPairs.add(killKey);
+      newDomination = true;
+      killer.stats.dominations = (killer.stats.dominations || 0) + 1;
+    }
+    if (wasDominated) killer.stats.revenges = (killer.stats.revenges || 0) + 1;
+    killer.stats.streak = (killer.stats.streak || 0) + 1;
+    killer.stats.bestStreak = Math.max(killer.stats.bestStreak || 0, killer.stats.streak);
+    result.domination = newDomination;
+    result.dominating = this.dominationPairs.has(killKey);
+    result.revenge = wasDominated;
+    result.streak = killer.stats.streak;
+    return result;
+  }
+
+  isDominating(actorId) {
+    if (!actorId) return false;
+    const prefix = `${actorId}>`;
+    for (const key of this.dominationPairs) if (key.startsWith(prefix)) return true;
+    return false;
+  }
+
+  announceKillEvent(event, info) {
+    if (!event || (!event.domination && !event.revenge)) return;
+    const localId = this.local?.id;
+    const involvesLocal = info.killerId === localId || info.victimId === localId;
+    const tone = info.killerTeam === 'red' || info.killerTeam === 'blue' ? info.killerTeam : 'neutral';
+    if (event.domination) {
+      let text;
+      if (info.killerId === localId) text = `Вы доминируете: ${info.victimName}`;
+      else if (info.victimId === localId) text = `${info.killerName} доминирует над вами`;
+      else text = `${info.killerName} доминирует: ${info.victimName}`;
+      this.emit('announce', { text, tone, big: involvesLocal });
+    }
+    if (event.revenge) {
+      let text;
+      if (info.killerId === localId) text = `Вы отомстили: ${info.victimName}`;
+      else if (info.victimId === localId) text = `${info.killerName} отомстил вам`;
+      else text = `${info.killerName} отомстил: ${info.victimName}`;
+      this.emit('announce', { text, tone, big: involvesLocal });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Chat and bot orders
+  // ---------------------------------------------------------------------------
+
+  sanitizeChatText(text) {
+    return String(text ?? '')
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, CHAT_MAX_LENGTH);
+  }
+
+  sendChat(text, channel = 'team') {
+    if (!this.isOnline || !this.net) return false;
+    const clean = this.sanitizeChatText(text);
+    if (!clean) return false;
+    const ch = channel === 'all' ? 'all' : 'team';
+    if (this.isClient) {
+      if (!this.net.connected) return false;
+      this.net.sendClient({ type: 'chat', channel: ch, text: clean });
+      return true;
+    }
+    this.hostHandleChat(this.local, ch, clean);
+    return true;
+  }
+
+  handleChatEntry(entry) {
+    if (!entry || entry.channel !== 'team' && entry.channel !== 'all') return;
+    const text = this.sanitizeChatText(entry.text);
+    if (!text) return;
+    this.emit('chat', {
+      type: 'chat',
+      from: entry.from || null,
+      name: String(entry.name || 'Игрок').slice(0, 32),
+      team: entry.team === 'red' || entry.team === 'blue' ? entry.team : null,
+      channel: entry.channel,
+      text,
+      at: Number(entry.at) || this.time,
+    });
+  }
+
+  hostHandleChat(actor, channel, text) {
+    if (!this.authority || !actor) return;
+    const clean = this.sanitizeChatText(text);
+    if (!clean) return;
+    const ch = channel === 'all' ? 'all' : 'team';
+    // Rate-limit relayed chat per player. Quick phrases are short, but no
+    // command should be able to flood the room's MQTT topic.
+    if (this.time - (actor.lastChatAt ?? -99) < 0.25) return;
+    actor.lastChatAt = this.time;
+    const entry = {
+      type: 'chat', from: actor.id, name: actor.name, team: actor.team,
+      channel: ch, text: clean, at: Math.round(this.time * 100) / 100,
+    };
+    if (ch === 'all') {
+      this.handleChatEntry(entry);
+      this.net?.sendChat(entry);
+      return;
+    }
+    // Team chat is routed only to living humans on the same team; it is not
+    // broadcast to the shared topic, so the other team cannot read it.
+    if (this.local.team === actor.team) this.handleChatEntry(entry);
+    if (this.net) {
+      for (const a of this.actorList) {
+        if (a.isRemote && !a.isBot && a.team === actor.team) this.sendDirect(a.id, entry);
+      }
+    }
+  }
+
+  getBotOrder(team) {
+    const order = this.botOrders?.[team];
+    if (!order) return null;
+    if (order.until && this.time >= order.until) {
+      this.botOrders[team] = null;
+      return null;
+    }
+    if (order.type === 'follow') {
+      const leader = this.getActor(order.issuerId);
+      if (!leader || !leader.alive) return null;
+    }
+    return order;
+  }
+
+  issueBotOrder(type) {
+    if (!['attack', 'defend', 'follow', 'free'].includes(type) || this.phase !== 'playing') return false;
+    if (this.isClient) {
+      if (!this.net?.connected) return false;
+      this.net.sendClient({ type: 'botOrder', order: type });
+      return true;
+    }
+    this.applyBotOrder(this.local, type);
+    return true;
+  }
+
+  applyBotOrder(actor, type) {
+    if (!actor || !['attack', 'defend', 'follow', 'free'].includes(type)) return;
+    if (!TEAMS[actor.team]) return;
+    if (type === 'free') {
+      this.botOrders[actor.team] = null;
+    } else {
+      this.botOrders[actor.team] = { type, issuerId: actor.id, at: this.time, until: this.time + BOT_ORDER_MS / 1000 };
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -3164,7 +3522,8 @@ export class Match {
       alive: a.alive, respawnAt: a.respawnAt, pendingClass: a.pendingClass,
       canRespawn: !a.alive && this.phase === 'playing' && this.time >= a.respawnAt - 0.001,
       phase: this.phase, winner: this.winner, scores: this.scores,
-      time: this.time, scoreLimit: MATCH.capturesToWin,
+      gameMode: this.gameMode, koth: this.koth, kothPoint: this.kothPoint || null,
+      time: this.time, scoreLimit: this.gameMode === 'koth' ? MATCH.kothScoreLimit : MATCH.capturesToWin,
     };
   }
 
@@ -3181,6 +3540,7 @@ export class Match {
     net.onClientMessage = (msg) => this.handleClientMessage(msg);
     net.onWorld = (world) => this.handleWorld(world);
     net.onDirect = (msg) => this.handleDirect(msg);
+    net.onChat = (msg) => this.handleChatEntry(msg);
     net.onFx = (fx) => {
       if (!fx || fx.from === this.selfId) return;
       this.applyFx(fx);
@@ -3226,6 +3586,7 @@ export class Match {
   }
 
   serializeFlags() {
+    if (this.gameMode === 'koth') return [];
     return TEAM_KEYS.map((team) => {
       const f = this.flags[team];
       return {
@@ -3243,9 +3604,17 @@ export class Match {
     }
     const world = {
       type: 'world',
+      gameMode: this.gameMode,
+      mapId: this.level.mapId || 'twoforts',
       time: Math.round(this.time * 100) / 100,
       phase: this.phase, winner: this.winner, scores: { ...this.scores },
       flags: this.serializeFlags(),
+      koth: this.gameMode === 'koth' ? {
+        owner: this.koth?.owner || null,
+        cap: this.koth?.capturingTeam || null,
+        p: Math.round((this.koth?.progress || 0) * 1000) / 1000,
+        c: this.koth?.contested ? 1 : 0,
+      } : null,
       bots: this.bots.filter((b) => b.alive || b.respawnAt).map((b) => this.snapshotActor(b)),
       humans,
       buildings: this.buildingSystem ? this.buildingSystem.serializeWorld() : [],
@@ -3260,6 +3629,14 @@ export class Match {
   handleClientMessage(msg) {
     if (!this.authority || !msg) return;
     const fromActor = this.getActor(msg.from);
+    if (msg.type === 'chat') {
+      if (fromActor) this.hostHandleChat(fromActor, msg.channel, msg.text);
+      return;
+    }
+    if (msg.type === 'botOrder') {
+      if (fromActor) this.applyBotOrder(fromActor, msg.order);
+      return;
+    }
     if (msg.type === 'state') {
       const s = msg.a;
       if (!s || s.id !== msg.from || s.id === this.selfId) return;
@@ -3401,6 +3778,14 @@ export class Match {
     this.scores = { blue: world.scores?.blue || 0, red: world.scores?.red || 0 };
     this.phase = world.phase || 'playing';
     this.winner = world.winner || null;
+    if (this.gameMode === 'koth' && this.koth && world.koth) {
+      const prevOwner = this.koth.owner || null;
+      this.koth.owner = world.koth.owner || null;
+      this.koth.capturingTeam = world.koth.cap || null;
+      this.koth.progress = Number(world.koth.p) || 0;
+      this.koth.contested = !!world.koth.c;
+      if (this.koth.owner && this.koth.owner !== prevOwner) this.notifyKothCapture(this.koth.owner);
+    }
 
     for (const f of world.flags || []) {
       const flag = this.flags[f.t];
@@ -3490,6 +3875,10 @@ export class Match {
       }
       case 'capture': {
         local.stats.captures = (local.stats.captures || 0) + 1;
+        break;
+      }
+      case 'chat': {
+        this.handleChatEntry(msg);
         break;
       }
       default: break;

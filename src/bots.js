@@ -78,6 +78,12 @@ export class BotController {
     this.targetSeenAt = 0;
     this.spyTunnel = false;
     this.rampTopNodeId = `${this.rolePrefix}_ramp_top_l`;
+    this.kothMode = match.gameMode === 'koth';
+    if (this.kothMode) {
+      const nodes = match.level.kothPointNodes?.length ? match.level.kothPointNodes : ['koth_point'];
+      this.offenseNode = nodes[this.hash % nodes.length];
+      this.homeNode = nodes[0];
+    }
     this.aimJitterYaw = 0;
     this.aimJitterPitch = 0;
     this.jitterAt = 0;
@@ -338,6 +344,28 @@ export class BotController {
     const a = this.actor;
     const nav = m.level.nav;
     let desired = null;
+
+    // A player-issued team order overrides normal role goals. Bot AI still
+    // fights, heals and builds, but its movement destination follows the order.
+    const order = typeof m.getBotOrder === 'function' ? m.getBotOrder(a.team) : null;
+    if (order) {
+      if (order.type === 'attack') {
+        desired = this.offenseNode;
+      } else if (order.type === 'defend') {
+        desired = this.homeNode;
+      } else if (order.type === 'follow') {
+        const leader = m.getActor(order.issuerId);
+        if (leader) {
+          const node = nav.nearest(leader.pos.x, leader.pos.y, leader.pos.z);
+          desired = node?.id || null;
+        }
+      }
+      if (desired) {
+        if (desired !== this.goalId || this.needRepath) this.setPath(desired);
+        return;
+      }
+    }
+
     if (a.cls === 'engineer') {
       const owned = [...m.buildingSystem.buildings.values()].filter((b) => b.ownerId === a.id);
       const hasSentry = owned.some((b) => b.type === 'sentry');
@@ -359,6 +387,8 @@ export class BotController {
         if (dx * dx + dz * dz < 1.4 * 1.4 && Math.abs(node.y - a.pos.y) < 1.3) this.spyTunnel = true;
       }
       desired = this.spyTunnel ? null : this.rampTopNodeId;
+    } else if (m.gameMode === 'koth') {
+      desired = this.offenseNode;
     } else if (a.carryingFlag) {
       desired = this.homeNode;
     } else {
