@@ -21,6 +21,8 @@ export const MAP = {
   basementY: -2.6,
   basementCeilY: -0.42,
   battlementY: 4.8,
+  // Safety net / death zone well below the lowest real floor (tunnel at -6.4).
+  killY: -10.0,
   bridgeHalf: 3.3,
   flagZ: 52,
 };
@@ -236,12 +238,23 @@ export class Level {
 
   getMaterial(name) {
     if (this.materials[name]) return this.materials[name];
-    const color = MATERIALS[name] ?? 0xff00ff;
+    const isFloor = name.startsWith('floor_');
+    const base = isFloor ? name.slice(6) : name;
+    const color = MATERIALS[base] ?? MATERIALS[name] ?? 0xff00ff;
     let mat;
-    if (BASIC_MATERIALS.has(name)) {
-      mat = new THREE.MeshBasicMaterial({ color, fog: name !== 'cloud', toneMapped: name !== 'cloud' });
+    if (BASIC_MATERIALS.has(base)) {
+      mat = new THREE.MeshBasicMaterial({ color, fog: base !== 'cloud', toneMapped: base !== 'cloud' });
     } else {
       mat = new THREE.MeshStandardMaterial({ color, roughness: 0.93, metalness: 0.0, flatShading: true });
+    }
+    // Floor decoration (path/dirt slabs, thresholds and floor boxes) sits on
+    // top of structural geometry. Pulling floor materials a fraction toward
+    // the camera resolves coplanar overlaps with wall tops (the old
+    // battlement roof flicker) without moving collision surfaces.
+    if (isFloor) {
+      mat.polygonOffset = true;
+      mat.polygonOffsetFactor = -1;
+      mat.polygonOffsetUnits = -1;
     }
     mat.name = name;
     this.materials[name] = mat;
@@ -286,7 +299,7 @@ export class Level {
     [z0, z1] = sorted(z0, z1);
     if (collide) this.floors.push({ kind: 'box', x0, x1, z0, z1, top });
     if (occlude) this.addOcc(x0, x1, top - thickness, top, z0, z1, 'floor');
-    if (visual) this.boxVisual(x0, x1, top - thickness, top, z0, z1, material);
+    if (visual) this.boxVisual(x0, x1, top - thickness, top, z0, z1, `floor_${material}`);
   }
 
   addCeilingBox(x0, x1, z0, z1, bottom, material = 'stoneDark', thickness = 0.35, opts = {}) {
@@ -335,7 +348,7 @@ export class Level {
         if (top > baseY + 0.02) {
           const geo = new THREE.BoxGeometry(x1 - x0, top - baseY, Math.abs(zb - za) + 0.0001);
           geo.translate((x0 + x1) / 2, (baseY + top) / 2, (za + zb) / 2);
-          this.addGeo(material, geo);
+          this.addGeo(`floor_${material}`, geo);
         }
       }
     }
@@ -747,6 +760,13 @@ export class Level {
         const x0 = side * 24.5 - 2.5, x1 = side * 24.5 + 2.5;
         if (s > 0) this.addRamp({ x0, x1, z0: 10.4, z1: 14.05, y0: MAP.riverBedY, y1: 0, baseY: MAP.riverBedY - 0.05, material: 'stone', support: true });
         else this.addRamp({ x0, x1, z0: -10.4, z1: -14.05, y0: MAP.riverBedY, y1: 0, baseY: MAP.riverBedY - 0.05, material: 'stone', support: true });
+        // Flanking retaining walls close the sloped support wedges. Without them
+        // a player could walk under a river stair from the riverbed and fall
+        // through the gap between the ramp underside and the bank.
+        const rz0 = Math.min(s * 10.4, s * 14.05), rz1 = Math.max(s * 10.4, s * 14.05);
+        for (const wx of [x0, x1 - 0.3]) {
+          this.addWallBox(wx, wx + 0.3, MAP.riverBedY - 0.1, 0, rz0, rz1, 'stoneDark');
+        }
         // low handrail posts on both sides of the water stairs
         for (const s2 of [-1, 1]) {
           const xx = side * 24.5 + s2 * 2.55;
@@ -838,7 +858,7 @@ export class Level {
       // ceiling hole is intentional; a handrail sits between court and the well
       this.addWallBox(side * 12.05 - 0.1, side * 12.05 + 0.1, 0, 1.1, Math.min(z39, z47) + 0.6, Math.max(z39, z47), 'woodDark');
       this.addRamp({
-        x0: side * 8, x1: side * 10, z0: S * 38, z1: z30, y0: 0, y1: MAP.battlementY,
+        x0: side * 7.8, x1: side * 10.2, z0: S * 38, z1: z30, y0: 0, y1: MAP.battlementY,
         baseY: 0, material: 'wood', support: true,
       });
       // Battlement stair railings: slim posts.
@@ -862,10 +882,10 @@ export class Level {
 
     // ------------------------------------------------- structural perimeter walls
     // Gatehouse shoulders (solid).
-    this.addWallBox(-16.5, -2.5, 0, MAP.battlementY, Math.min(zFront, z30), Math.max(zFront, z30), 'wall');
-    this.addWallBox(2.5, 16.5, 0, MAP.battlementY, Math.min(zFront, z30), Math.max(zFront, z30), 'wall');
+    this.addWallBox(-16.5, -2.5, 0, MAP.battlementY - 0.04, Math.min(zFront, z30), Math.max(zFront, z30), 'wall');
+    this.addWallBox(2.5, 16.5, 0, MAP.battlementY - 0.04, Math.min(zFront, z30), Math.max(zFront, z30), 'wall');
     // Gate lintel.
-    this.addWallBox(-2.5, 2.5, 3.5, MAP.battlementY, Math.min(S * 22, S * 22 + 0.45), Math.max(S * 22, S * 22 + 0.45), 'stone');
+    this.addWallBox(-2.5, 2.5, 3.5, MAP.battlementY - 0.04, Math.min(S * 22, S * 22 + 0.45), Math.max(S * 22, S * 22 + 0.45), 'stone');
     // Front parapet of the battlement.
     this.addWallBox(-16.5, 16.5, MAP.battlementY, MAP.battlementY + 1.15, Math.min(S * 22, S * 22 + 0.42), Math.max(S * 22, S * 22 + 0.42), 'stone');
     // Side parapets.
@@ -930,7 +950,9 @@ export class Level {
     const halfW = 17.25, eave = S > 0 ? 47 : -56.5;
     const length = 11.2;
     const angle = Math.atan2(ridgeY - eaveY, halfW);
-    const panelLen = Math.hypot(halfW, ridgeY - eaveY);
+    // Shorten each panel by 8cm so the two slopes meet under the ridge beam
+    // instead of overlapping and shimmering at the ridge line.
+    const panelLen = Math.hypot(halfW, ridgeY - eaveY) - 0.08;
     this.addOrientedBox(roof, panelLen, 0.28, length, halfW / 2, (eaveY + ridgeY) / 2, S * 51.5, -angle, 0);
     this.addOrientedBox(roof, panelLen, 0.28, length, -halfW / 2, (eaveY + ridgeY) / 2, S * 51.5, angle, 0);
     this.boxVisual(-0.18, 0.18, ridgeY - 0.05, ridgeY + 0.2, S * 46, S * 57, 'woodDark');
@@ -1352,10 +1374,11 @@ export class Level {
       for (const g of geos) g.dispose();
       if (!merged) continue;
       merged.computeBoundingSphere();
+      const base = name.startsWith('floor_') ? name.slice(6) : name;
       const mesh = new THREE.Mesh(merged, this.getMaterial(name));
       mesh.name = `static_${name}`;
-      mesh.castShadow = !NO_SHADOW_MATERIALS.has(name) && !BASIC_MATERIALS.has(name);
-      mesh.receiveShadow = !BASIC_MATERIALS.has(name);
+      mesh.castShadow = !NO_SHADOW_MATERIALS.has(base) && !BASIC_MATERIALS.has(base);
+      mesh.receiveShadow = !BASIC_MATERIALS.has(base);
       this.root.add(mesh);
     }
     this.batches.clear();

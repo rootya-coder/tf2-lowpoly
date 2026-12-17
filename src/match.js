@@ -13,6 +13,7 @@ import { Effects } from './effects.js';
 import { InputState } from './input.js';
 import { BotController } from './bots.js';
 import { BuildingSystem } from './buildings.js';
+import { MAP } from './map.js';
 
 const CAPTURE_RETURN_TIME = 45;
 const BASE_FOV = 68;
@@ -850,7 +851,12 @@ export class Match {
     // Vertical movement and floor snapping.
     const prevFeet = actor.pos.y;
     actor.pos.y += actor.vel.y * dt;
-    const stepAllowance = actor.onGround ? 0.42 : 0.035;
+    // A small airborne tolerance (3.5cm) is smaller than the per-frame rise of
+    // an uphill ramp at sprint speed. An airborne actor moving up a ramp could
+    // then miss the ramp surface and fall through it. Use the normal step
+    // height while airborne too; it only affects floors a actor is hovering
+    // over, never walls.
+    const stepAllowance = 0.42;
     const floor = L.floorHeightAt(actor.pos.x, actor.pos.z, prevFeet + stepAllowance);
     let grounded = false;
     if (floor !== null && actor.pos.y <= floor + 0.001) {
@@ -1165,10 +1171,14 @@ export class Match {
     }
 
     this.updateProxyMotion(dt);
+    this.checkVoidFalls();
     this.updateActorVisuals(dt);
     this.updateBeams(dt);
     this.updateFlagsVisuals(dt);
     this.updateGhost(dt);
+    // Effects are pooled/timed transient meshes; without this tick tracers,
+    // muzzle flashes and debris would stay in the world forever.
+    this.effects.update(dt);
     this.updateCamera(dt);
     this.updateViewModel(dt);
     this.updateMeta(dt);
@@ -2933,6 +2943,34 @@ export class Match {
       a.yaw += dyaw * Math.min(1, dt * 16);
       a.pitch += (a.targetPitch - a.pitch) * Math.min(1, dt * 14);
       a.proxySpeed = Math.hypot(a.pos.x - bx, a.pos.z - bz) / Math.max(0.0001, dt);
+    }
+  }
+
+  checkVoidFalls() {
+    if (this.phase !== 'playing') return;
+    // Kill zone below the lowest point of the map plus an out-of-bounds guard.
+    // This catches holes/tunnels that would otherwise drop an actor forever.
+    const killY = MAP.killY;
+    const margin = 4;
+    for (const a of this.actorList) {
+      if (!a.alive) continue;
+      const outside = Math.abs(a.pos.x) > MAP.halfX + margin || Math.abs(a.pos.z) > MAP.halfZ + margin;
+      if (!(a.pos.y < killY || outside)) continue;
+      if (a.isLocal || (a.isBot && this.authority)) {
+        this.applyDamage(a, 1000000, null, {
+          weapon: 'Падение за пределы карты', ignoreUber: true, ignoreSpawnSafe: true, fall: true, voidFall: true,
+        });
+      } else if (a.isRemote && this.authority) {
+        // The host enforces the same kill plane for connected humans, with a
+        // throttle so a laggy state snapshot cannot cause a message storm.
+        if (this.time - (a.lastVoidHitAt || -99) >= 1) {
+          a.lastVoidHitAt = this.time;
+          this.routeDamage(a, 1000000, {
+            weaponId: 'void', weapon: 'Падение за пределы карты',
+            ignoreUber: true, ignoreSpawnSafe: true, fall: true, voidFall: true,
+          }, null);
+        }
+      }
     }
   }
 
