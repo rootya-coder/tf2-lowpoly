@@ -21,8 +21,8 @@ import { Match } from './match.js';
 import { UI } from './ui.js';
 import { InputState } from './input.js';
 import { AudioManager } from './audio.js';
-import { Network, normalizeRoomCode } from './net.js';
-import { CLASSES, TEAMS } from './config.js';
+import { Network, Lobby, normalizeRoomCode } from './net.js';
+import { CLASSES, CLASS_ORDER, TEAMS } from './config.js';
 
 const URL_PARAMS = new URLSearchParams(location.search);
 const DEBUG_NO_GL = URL_PARAMS.has('nogl');
@@ -71,9 +71,11 @@ class App {
     this.ui.setSettings(this.settings);
 
     this.ui.onSettingsChange = (next) => this.applySettings(next);
-    this.ui.onRespawn = () => this.handleRespawn();
     this.ui.onHudPause = () => { try { this.audio.init(); } catch { /* ignore */ } this.openPause(); };
-    this.ui.onModalClose = () => {};
+    this.ui.onModalClose = (name) => {
+      if (name === 'online') this.stopLobbyListener();
+    };
+    this.ui.onJoinRoom = (code) => this.joinRoomFromLobby(code);
 
     this.scene = null;
     this.camera = null;
@@ -81,6 +83,7 @@ class App {
     this.level = null;
     this.match = null;
     this.network = null;
+    this.lobby = null;
     this.currentConfig = null;
     this.isOnline = false;
     this.roomCode = '';
@@ -218,6 +221,7 @@ class App {
       if (alert) {
         this.ui.showNickError('Введите ник — минимум 2 символа.');
         this.ui.closeModal('online');
+        this.stopLobbyListener();
       }
       return null;
     }
@@ -289,7 +293,7 @@ class App {
     m.on('hit', (e) => this.ui.hitmarker(e));
     m.on('hurt', () => this.ui.hurt());
     m.on('localDied', (e) => this.onLocalDied(m, e));
-    m.on('localSpawned', () => { this.ui.hideDeath(); });
+    m.on('localSpawned', () => this.onLocalSpawned());
     m.on('roundEnd', (e) => this.onRoundEnd(m, e));
     m.on('netLost', (e) => this.onNetLost(e));
     if (this.isOnline) {
@@ -311,6 +315,7 @@ class App {
     this.ui.clearTransient();
     this.ui.closeModal('online');
     this.ui.closeModal('settings');
+    this.stopLobbyListener();
     this.ui.setLandingState({
       name: config.name, cls: config.cls, team: config.team,
     });
@@ -344,6 +349,7 @@ class App {
   leaveToMenu() {
     if (this.state === 'menu') return;
     this.state = 'menu';
+    this.stopLobbyListener();
     this.expectUnlock = true;
     if (document.pointerLockElement === this.canvas) {
       try { document.exitPointerLock(); } catch { /* ignore */ }
@@ -432,30 +438,26 @@ class App {
     this.ui.showEnterOverlay(false);
     this.input.releaseAll();
     this.ui.showDeath(match, e.actor);
-    if (document.pointerLockElement === this.canvas) {
-      this.expectUnlock = true;
-      try { document.exitPointerLock(); } catch { /* ignore */ }
-    }
-    this.hadLock = false;
+    // Keep pointer lock active so the player respawns without a click. The
+    // class can be changed with 1-9 while the respawn timer runs.
     this.audio.play?.('click', { volume: 0.12 });
   }
 
-  handleRespawn() {
+  onLocalSpawned() {
+    this.ui.hideDeath();
     const m = this.match;
-    if (!m || m.phase !== 'playing') return;
-    const cls = this.ui.deathSelectedClass;
-    this.audio.init();
-    const ok = m.localRespawn(cls);
-    if (!ok) {
-      this.ui.toast('Возрождение ещё недоступно', 'warn');
-      return;
-    }
+    if (!m) return;
     this.currentConfig = { ...(this.currentConfig || {}), cls: m.local.cls, team: m.local.team };
     this.saveProfile(this.currentConfig);
-    this.ui.hideDeath();
-    this.paused = false;
-    this.controlPaused = false;
-    this.requestPointerLock();
+    const pointerLost = !DEBUG_NO_LOCK && document.pointerLockElement !== this.canvas;
+    if (pointerLost && m.phase === 'playing' && this.state === 'playing') {
+      // Death may have happened while the player had already lost pointer
+      // lock (e.g. online pause). Ask for one click to resume mouse control.
+      this.ui.showEnterOverlay(true);
+      this.input.releaseAll();
+      if (!this.isOnline) this.controlPaused = true;
+      else m.local.safeUntil = m.time + 4;
+    }
   }
 
   onRoundEnd(match, e) {
@@ -531,9 +533,36 @@ class App {
         : 'Публичный MQTT-relay (EMQX / HiveMQ / Mosquitto / Eclipse) · без регистрации · до 18 игроков';
     const code = normalizeRoomCode(this.els.onlineCode.value);
     if (code) this.els.onlineCode.value = code;
+    this.startLobbyListener();
     setTimeout(() => {
       if (this.els.onlineCode.value) this.els.onlineCode.focus();
     }, 60);
+  }
+
+  startLobbyListener() {
+    if (this.lobby || this.state !== 'menu') return;
+    this.lobby = new Lobby({
+      onUpdate: (info) => {
+        if (this.lobby) this.ui.setLobbyUpdate(info);
+      },
+    });
+    this.lobby.start();
+  }
+
+  stopLobbyListener() {
+    if (!this.lobby) return;
+    try { this.lobby.stop(); } catch { /* ignore */ }
+    this.lobby = null;
+    this.ui.setLobbyUpdate({ rooms: [], connected: 0, total: 0 });
+  }
+
+  joinRoomFromLobby(code) {
+    if (this.connecting || !this.lobby) return;
+    const normalized = normalizeRoomCode(code);
+    if (normalized.length < CODE_LEN) return;
+    this.els.onlineCode.value = normalized;
+    this.audio.init();
+    this.startOnlineClient();
   }
 
   setOnlineBusy(busy) {
@@ -547,6 +576,7 @@ class App {
     this.ui.showLoading(false);
     this.ui.openModal('online');
     this.els.onlineNote.textContent = message;
+    this.startLobbyListener();
     this.ui.toast(message, 'warn');
   }
 
@@ -559,6 +589,7 @@ class App {
     this.saveProfile(config);
     this.setOnlineBusy(true);
     this.ui.closeModal('online');
+    this.stopLobbyListener();
     this.ui.showLoading(true, 'Создаём комнату…', 'Проверяем публичные MQTT-relay: EMQX, HiveMQ, Mosquitto, Eclipse.');
     let net = null;
     try {
@@ -599,6 +630,7 @@ class App {
     this.els.onlineCode.value = code;
     this.setOnlineBusy(true);
     this.ui.closeModal('online');
+    this.stopLobbyListener();
     this.ui.showLoading(true, 'Ищем комнату…', `Подключаемся к комнате ${code} через выбранный хостом relay.`);
     let net = null;
     try {
@@ -813,6 +845,17 @@ class App {
         // open the pause menu there. Without pointer lock Escape resumes a pause.
         if (this.state === 'playing' && this.match && !this.paused) return;
       }
+      // While dead, 1-9 change the respawn class. Pointer lock stays active,
+      // so the mouse is busy looking and the class cards are keyboard-driven.
+      if (this.ui.deathShown && this.state === 'playing' && !e.repeat) {
+        const digit = /^(?:Digit|Numpad)([1-9])$/.exec(e.code);
+        if (digit) {
+          e.preventDefault();
+          const cls = CLASS_ORDER[Number(digit[1]) - 1];
+          if (cls) this.ui.selectDeathClass(cls);
+          return;
+        }
+      }
       if (e.code === 'Tab') {
         if (this.isInputActive()) {
           e.preventDefault();
@@ -905,6 +948,7 @@ class App {
     this.els.loading.addEventListener('click', (e) => e.stopPropagation());
     this.els.onlineNote.addEventListener('click', (e) => e.stopPropagation());
     window.addEventListener('beforeunload', () => {
+      try { this.lobby?.stop(); } catch { /* ignore */ }
       try { this.network?.close({ announce: false }); } catch { /* ignore */ }
     });
   }

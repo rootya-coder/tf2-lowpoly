@@ -1238,6 +1238,12 @@ export class Match {
       }
     }
     if (this.authority) this.ensureBots();
+    // Like Team Fortress 2, the local player respawns automatically when the
+    // class timer expires. The class can be changed with 1-9 while the timer
+    // runs; no confirm button is required.
+    if (this.phase === 'playing' && !this.local.alive && this.time >= this.local.respawnAt) {
+      this.localRespawn(this.local.pendingClass || this.local.cls);
+    }
     // HUD consumers read fields directly from `local` and the actor list.
   }
 
@@ -1260,6 +1266,12 @@ export class Match {
       if (this.worldSendTimer >= 1 / 12) {
         this.worldSendTimer = 0;
         this.sendWorld();
+        // Keep the public room-list advertisement's player count current.
+        this.net.setLobbyHumans?.(
+          this.actorList.filter((a) => !a.isBot).length,
+          this.local.cls,
+          this.local.team,
+        );
       }
     }
   }

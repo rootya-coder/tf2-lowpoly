@@ -34,7 +34,7 @@ function sigil(cls) {
   return SIGILS[cls] || SIGILS.soldier;
 }
 
-function classCardHTML(key, selected, compact = false) {
+function classCardHTML(key, selected, compact = false, keyNumber = 0) {
   const c = CLASSES[key];
   return `<button type="button" class="class-card${selected ? ' is-selected' : ''}" data-class="${key}" style="--class-color:${c.accent}" aria-pressed="${selected}">
     <span class="class-card__sigil">${sigil(key)}</span>
@@ -43,6 +43,7 @@ function classCardHTML(key, selected, compact = false) {
       <span class="class-card__role">${c.role}</span>
     </span>
     <span class="class-card__hp">${c.hp}<small> HP</small></span>
+    ${keyNumber ? `<span class="class-card__key">${keyNumber}</span>` : ''}
   </button>`;
 }
 
@@ -73,7 +74,7 @@ export class UI {
       randomNick: el('random-nick'), teamToggle: el('team-toggle'), teamLabel: el('team-label'),
       landingClasses: el('landing-classes'), classBlurb: el('class-blurb'), blurbMark: el('blurb-mark'),
       blurbRole: el('blurb-role'), blurbName: el('blurb-name'), blurbDesc: el('blurb-desc'),
-      onlineModal: el('online-modal'), loadingModal: el('loading'), loadingText: el('loading-text'),
+      onlineModal: el('online-modal'), lobbyList: el('lobby-list'), lobbyStatus: el('lobby-status'), loadingModal: el('loading'), loadingText: el('loading-text'),
       loadingSub: el('loading-sub'), settingsModal: el('settings-modal'),
       hud: el('hud'), hurt: el('hurt-vignette'), lowHp: el('low-hp-vignette'), scope: el('scope'), scopeCharge: el('scope-charge'),
       scoreBlue: el('score-blue'), scoreRed: el('score-red'), objectiveLabel: el('objective-label'),
@@ -92,7 +93,7 @@ export class UI {
       carryNotice: el('carry-notice'), buildBar: el('build-bar'), spyPanel: el('spy-panel'), hudKeys: el('hud-keys'),
       hudPause: el('hud-pause'),
       death: el('death-screen'), deathCause: el('death-cause'), respawnCount: el('respawn-count'),
-      respawnBtn: el('respawn-btn'), respawnLabel: el('respawn-label'), deathClasses: el('death-classes'),
+      respawnLabel: el('respawn-label'), deathClasses: el('death-classes'),
       pause: el('pause'), pauseRoom: el('pause-room'),
       end: el('end-screen'), endEyebrow: el('end-eyebrow'), endTitle: el('end-title'), endScore: el('end-score'),
       endSub: el('end-sub'), endStats: el('end-stats'), endAgain: el('end-again-btn'), endMenu: el('end-menu-btn'),
@@ -106,10 +107,11 @@ export class UI {
     };
     this.buildObjectiveMarkers();
     this.bind();
-    this.onRespawn = null;
     this.onSettingsChange = null;
     this.onSound = null;
     this.onModalClose = null;
+    this.onJoinRoom = null;
+    this.lobbyRooms = [];
     this.renderClassCards();
     this.updateBlurb();
   }
@@ -211,10 +213,9 @@ export class UI {
     this.deathSelectedClass = actor.pendingClass || actor.cls;
     this.renderDeathClassCards();
     this.els.death.classList.remove('hidden');
-    this.els.respawnBtn.disabled = true;
     this.els.deathCause.textContent = actor.lastAttacker
-      ? `Вас устранил ${actor.lastAttacker.name}. Выберите класс и возродитесь.`
-      : 'Выберите класс и возродитесь.';
+      ? `Вас устранил ${actor.lastAttacker.name}. Класс можно сменить клавишами 1–9.`
+      : 'Возрождение начнётся автоматически. Класс можно сменить клавишами 1–9.';
     this.updateDeath(actor.respawnAt, match.time);
   }
 
@@ -224,7 +225,7 @@ export class UI {
   }
 
   renderDeathClassCards() {
-    this.els.deathClasses.innerHTML = CLASS_ORDER.map((k) => classCardHTML(k, k === this.deathSelectedClass)).join('');
+    this.els.deathClasses.innerHTML = CLASS_ORDER.map((k, i) => classCardHTML(k, k === this.deathSelectedClass, true, i + 1)).join('');
   }
 
   selectDeathClass(key) {
@@ -239,17 +240,8 @@ export class UI {
     if (!this.deathShown) return;
     const remaining = Math.max(0, respawnAt - time);
     const n = Math.ceil(remaining);
-    const btn = this.els.respawnBtn;
     if (this.els.respawnCount.textContent !== String(n)) this.els.respawnCount.textContent = String(n);
-    const ready = remaining <= 0.001;
-    if (btn.disabled === ready) btn.disabled = !ready;
-    if (ready) {
-      if (this.els.respawnCount.textContent !== 'Готово') this.els.respawnCount.textContent = 'Готово';
-      if (this.els.respawnLabel) this.els.respawnLabel.textContent = 'возрождение доступно';
-    } else {
-      if (this.els.respawnCount.textContent === 'Готово' || this.els.respawnCount.textContent === '0') this.els.respawnCount.textContent = String(n);
-      if (this.els.respawnLabel) this.els.respawnLabel.textContent = 'секунд до возрождения';
-    }
+    if (this.els.respawnLabel) this.els.respawnLabel.textContent = remaining > 0.001 ? 'до возрождения' : 'возрождение';
   }
 
   showPause(show) { this.els.pause.classList.toggle('hidden', !show); }
@@ -268,6 +260,69 @@ export class UI {
     this.els.roomCodeHud.textContent = code || '';
     this.els.roomChip.classList.toggle('hidden', !code);
     this.els.pauseRoom.innerHTML = code ? `Комната <b>${code}</b> · подключение через публичный relay` : '';
+  }
+
+  setLobbyUpdate({ rooms = [], connected = 0, total = 0 } = {}) {
+    this.lobbyRooms = rooms;
+    if (this.els.lobbyStatus) {
+      this.els.lobbyStatus.textContent = rooms.length
+        ? `Найдено: ${rooms.length}`
+        : connected > 0
+          ? 'Пока пусто'
+          : total > 0
+            ? 'Поиск relay…'
+            : 'Нет доступных relay';
+    }
+    const box = this.els.lobbyList;
+    if (!box) return;
+    if (!rooms.length) {
+      const p = document.createElement('p');
+      p.className = 'lobby-empty';
+      p.textContent = total === 0
+        ? 'Relay недоступны — список комнат сейчас не загрузить. Войти по коду тоже не получится, пока relay не оживёт.'
+        : connected > 0
+          ? 'Пока никто не открыл комнату. Создайте свою — она появится у других в этом списке.'
+          : 'Подключаемся к relay и ищем открытые комнаты…';
+      box.replaceChildren(p);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const room of rooms) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'lobby-room';
+      btn.dataset.roomCode = room.code;
+      const cls = CLASSES[room.cls];
+      const team = TEAMS[room.team];
+      btn.style.setProperty('--room-team', team?.css || 'var(--ink)');
+      btn.setAttribute('aria-label', `Войти в комнату ${room.code}`);
+
+      const code = document.createElement('span');
+      code.className = 'lobby-room__code';
+      code.textContent = room.code;
+
+      const info = document.createElement('span');
+      info.className = 'lobby-room__info';
+      const host = document.createElement('b');
+      host.textContent = room.host || 'Хост';
+      const meta = document.createElement('small');
+      const dot = document.createElement('i');
+      dot.className = 'lobby-room__dot';
+      meta.append(dot, document.createTextNode([cls?.name, team?.name].filter(Boolean).join(' · ') || 'Комната'));
+      info.append(host, meta);
+
+      const players = document.createElement('span');
+      players.className = 'lobby-room__players';
+      players.textContent = `${room.humans}/${room.max}`;
+
+      const join = document.createElement('span');
+      join.className = 'lobby-room__join';
+      join.textContent = 'ВОЙТИ';
+
+      btn.append(code, info, players, join);
+      frag.append(btn);
+    }
+    box.replaceChildren(frag);
   }
 
   setSettings(settings) {
@@ -864,12 +919,12 @@ export class UI {
       if (!card) return;
       this.selectDeathClass(card.dataset.class);
     });
-    this.els.respawnBtn.addEventListener('click', () => {
-      if (this.els.respawnBtn.disabled) return;
-      this.sound('click');
-      this.onRespawn?.();
-    });
     this.els.hudPause.addEventListener('click', () => this.onHudPause?.());
+    this.els.lobbyList.addEventListener('click', (e) => {
+      const row = e.target.closest('.lobby-room');
+      if (!row) return;
+      this.onJoinRoom?.(row.dataset.roomCode);
+    });
     for (const btn of document.querySelectorAll('[data-close]')) {
       btn.addEventListener('click', () => {
         const name = btn.dataset.close;

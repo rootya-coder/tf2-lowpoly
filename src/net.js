@@ -13,6 +13,9 @@
 //
 // This is deliberately trust-based — it is a fan project, not a competitive
 // anti-cheat service. Do not send secrets through a room.
+//
+// Open rooms are advertised by hosts on the selected relay's lobby topic and
+// discovered by the menu listening on all configured relays (see Lobby below).
 
 import mqtt from 'mqtt';
 
@@ -23,6 +26,9 @@ const PROBE_COUNT = 4;
 const PROBE_SPACING_MS = 100;
 const HOST_PROBE_TIMEOUT_MS = 7500;
 const CLIENT_TIMEOUT_MS = 14000;
+const LOBBY_BEACON_MS = 2000;
+const LOBBY_STALE_MS = 10000;
+const MAX_HUMANS = 18;
 
 const DEFAULT_RELAYS = [
   { key: 'E', name: 'EMQX', url: 'wss://broker.emqx.io:8084/mqtt' },
@@ -80,6 +86,11 @@ export class Network {
     this.joined = mode === 'host';
     this.lastWorld = null;
     this.lastError = '';
+    this.hostName = String(name || 'Хост').slice(0, 32);
+    this.hostCls = cls || '';
+    this.hostTeam = team || '';
+    this.lobbyHumans = 1;
+    this._lobbyTimer = null;
 
     this.onClientMessage = null;
     this.onWorld = null;
@@ -251,7 +262,47 @@ export class Network {
     this.connecting = false;
     this.joined = true;
     this._installClientListeners(client, true);
+    this._startLobbyBeacon();
     this._finishConnect();
+  }
+
+  _startLobbyBeacon() {
+    if (this.mode !== 'host' || this._lobbyTimer) return;
+    this._publishLobbyAd();
+    this._lobbyTimer = setInterval(() => this._publishLobbyAd(), LOBBY_BEACON_MS);
+  }
+
+  _publishLobbyAd() {
+    if (this.mode !== 'host' || !this.client || !this.connected || this.closed || !this.roomCode) return;
+    const payload = {
+      type: 'room',
+      v: 1,
+      code: this.roomCode,
+      host: this.hostName,
+      cls: this.hostCls,
+      team: this.hostTeam,
+      humans: this.lobbyHumans,
+      max: MAX_HUMANS,
+      relay: this.relay?.key || '',
+      t: Date.now(),
+    };
+    try {
+      this.client.publish(`${TOPIC_ROOT}lobby/${this.roomCode}`, JSON.stringify(payload), { qos: 0, retain: true });
+    } catch { /* ignore */ }
+  }
+
+  setLobbyHumans(count, cls = '', team = '') {
+    const n = Math.max(1, Math.min(MAX_HUMANS, Math.round(Number(count) || 1)));
+    if (n !== this.lobbyHumans) this.lobbyHumans = n;
+    if (cls) this.hostCls = cls;
+    if (team) this.hostTeam = team;
+  }
+
+  _stopLobbyBeacon() {
+    if (this._lobbyTimer) {
+      clearInterval(this._lobbyTimer);
+      this._lobbyTimer = null;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -453,14 +504,24 @@ export class Network {
   close({ announce = false } = {}) {
     if (this.closed) return;
     const client = this.client;
+    const wasHost = this.mode === 'host';
     this.closed = true;
     this.connected = false;
     this.connecting = false;
     this.client = null;
+    this._stopLobbyBeacon();
     if (this._connectTimer) { clearTimeout(this._connectTimer); this._connectTimer = null; }
     this._connectResolve = null;
     this._connectReject = null;
     if (!client) return;
+    if (wasHost && this.roomCode) {
+      // Remove the room advertisement immediately; the retained empty message
+      // clears the ad on brokers that support retained topics.
+      try {
+        client.publish(`${TOPIC_ROOT}lobby/${this.roomCode}`, JSON.stringify({ type: 'room-end', code: this.roomCode }), { qos: 0 });
+        client.publish(`${TOPIC_ROOT}lobby/${this.roomCode}`, '', { qos: 0, retain: true });
+      } catch { /* ignore */ }
+    }
     if (announce && this.mode === 'host' && this.base) {
       try {
         client.publish(`${this.base}/world`, JSON.stringify({ type: 'end' }), { qos: 0 });
@@ -471,5 +532,133 @@ export class Network {
       return;
     }
     try { client.end(true); } catch { /* ignore */ }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Lobby discovery: listens for room beacons on every configured relay.
+// ---------------------------------------------------------------------------
+
+export class Lobby {
+  constructor({ onUpdate = null } = {}) {
+    this.onUpdate = onUpdate;
+    this.relays = (Network.relays && Network.relays.length ? Network.relays : DEFAULT_RELAYS).slice();
+    this.clients = [];
+    this.rooms = new Map();
+    this.connected = 0;
+    this.running = false;
+    this._timer = null;
+  }
+
+  start() {
+    if (this.running) return;
+    this.running = true;
+    this.rooms.clear();
+    this.connected = 0;
+    this._emit({ searching: true });
+    for (const relay of this.relays) this._connect(relay);
+    this._timer = setInterval(() => this._prune(), 1500);
+  }
+
+  stop() {
+    if (!this.running) return;
+    this.running = false;
+    if (this._timer) { clearInterval(this._timer); this._timer = null; }
+    for (const client of this.clients) {
+      try { client.end(true); } catch { /* ignore */ }
+    }
+    this.clients = [];
+    this.rooms.clear();
+    this.connected = 0;
+  }
+
+  _emit(extra = {}) {
+    if (!this.running) return;
+    const rooms = [...this.rooms.values()]
+      .sort((a, b) => b.seenAt - a.seenAt)
+      .map(({ seenAt, ...room }) => room);
+    this.onUpdate?.({ rooms, connected: this.connected, total: this.relays.length, ...extra });
+  }
+
+  _connect(relay) {
+    let client;
+    try {
+      client = mqtt.connect(relay.url, {
+        clientId: `tf2lobby_${randomId(12)}`,
+        clean: true,
+        connectTimeout: 6000,
+        reconnectPeriod: 3000,
+        resubscribe: true,
+        keepalive: 30,
+        protocolVersion: 4,
+      });
+    } catch {
+      return;
+    }
+    this.clients.push(client);
+    let online = false;
+    client.on('connect', () => {
+      if (!this.running) return;
+      client.subscribe(`${TOPIC_ROOT}lobby/#`, { qos: 0 }, () => {});
+      if (!online) {
+        online = true;
+        this.connected++;
+        this._emit();
+      }
+    });
+    client.on('close', () => {
+      if (online) {
+        online = false;
+        this.connected = Math.max(0, this.connected - 1);
+        this._emit();
+      }
+    });
+    client.on('error', () => {});
+    client.on('message', (topic, payload) => this._handleMessage(relay, topic, payload));
+  }
+
+  _handleMessage(relay, topic, payload) {
+    if (!this.running) return;
+    const data = parseJson(payload);
+    if (!data) return;
+    if (data.type === 'room-end') {
+      const code = normalizeRoomCode(data.code);
+      if (code && this.rooms.delete(code)) this._emit();
+      return;
+    }
+    if (data.type !== 'room') return;
+    const code = normalizeRoomCode(data.code);
+    if (code.length !== CODE_LENGTH) return;
+    if (!this.relays.some((r) => r.key === code[0])) return;
+    const humans = Math.max(1, Math.min(MAX_HUMANS, Math.round(Number(data.humans) || 1)));
+    const max = Math.max(humans, Math.min(MAX_HUMANS, Math.round(Number(data.max) || MAX_HUMANS)));
+    const room = {
+      code,
+      host: String(data.host || 'Хост').slice(0, 32),
+      cls: String(data.cls || ''),
+      team: String(data.team || ''),
+      humans,
+      max,
+      relay: relay.key,
+      relayName: relay.name || '',
+      seenAt: performance.now(),
+    };
+    const prev = this.rooms.get(code);
+    const changed = !prev || prev.host !== room.host || prev.cls !== room.cls || prev.team !== room.team || prev.humans !== room.humans || prev.max !== room.max || prev.relay !== room.relay;
+    this.rooms.set(code, room);
+    if (changed) this._emit();
+  }
+
+  _prune() {
+    if (!this.running) return;
+    const now = performance.now();
+    let changed = false;
+    for (const [code, room] of this.rooms) {
+      if (now - room.seenAt > LOBBY_STALE_MS) {
+        this.rooms.delete(code);
+        changed = true;
+      }
+    }
+    if (changed) this._emit();
   }
 }

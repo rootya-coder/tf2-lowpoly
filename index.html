@@ -142,6 +142,15 @@
             </div>
           </div>
         </div>
+        <section class="lobby-panel" aria-label="Открытые комнаты">
+          <div class="lobby-panel__head">
+            <p class="eyebrow"><span>СЕЙЧАС</span> ОТКРЫТЫЕ КОМНАТЫ</p>
+            <span class="lobby-status" id="lobby-status" aria-live="polite">Ищем комнаты…</span>
+          </div>
+          <div id="lobby-list" class="lobby-list">
+            <p class="lobby-empty">Подключаемся к relay и ищем открытые комнаты…</p>
+          </div>
+        </section>
         <p class="online-note" id="online-note">Публичный MQTT-relay (EMQX / HiveMQ / Mosquitto / Eclipse) · без регистрации · до 18 игроков</p>
       </div>
     </div>
@@ -264,13 +273,13 @@
       <div class="death-panel">
         <p class="eyebrow"><span>ВОЗРОЖДЕНИЕ</span></p>
         <h2>Вы пали</h2>
-        <p class="death-panel__cause" id="death-cause">Следующий выход — через несколько секунд.</p>
+        <p class="death-panel__cause" id="death-cause">Возрождение начнётся автоматически.</p>
         <div class="death-panel__top">
           <div class="respawn-clock">
             <span class="respawn-clock__num" id="respawn-count">5</span>
             <span class="respawn-clock__label" id="respawn-label">до возрождения</span>
           </div>
-          <button id="respawn-btn" class="btn btn--primary" type="button" disabled>ВОЗРОДИТЬСЯ</button>
+          <div class="death-panel__hint">Класс — клавишами <kbd>1</kbd>–<kbd>9</kbd> · возрождение автоматическое</div>
         </div>
         <div class="death-panel__classes">
           <p class="eyebrow"><span>КЛАСС</span> выберите заново</p>
