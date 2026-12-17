@@ -1295,8 +1295,10 @@ export class Level {
       this.addCeilingBox(-11.5, 11.5, zMin, zMax, 4.1, 'snow', 0.35);
       // Team-colored door frame and banners facing the arena.
       const bannerMat = team === 'red' ? 'banner_red' : 'banner_blue';
-      const bz0 = Math.min(S * 31.82, S * 31.9);
-      const bz1 = Math.max(S * 31.82, S * 31.9);
+      const bzA = S * 31.79;
+      const bzB = S * 31.73;
+      const bz0 = Math.min(bzA, bzB);
+      const bz1 = Math.max(bzA, bzB);
       this.boxVisual(-10, -8.2, 1.3, 3.4, bz0, bz1, bannerMat);
       this.boxVisual(8.2, 10, 1.3, 3.4, bz0, bz1, bannerMat);
       this.boxVisual(-3.5, -3.0, 0, 3.0, bz0, bz1, bannerMat);
@@ -1337,9 +1339,8 @@ export class Level {
         const zRampBottom = S * 26;
         this.addFloorBox(x - 2, x + 2, Math.min(zTop, zLow), Math.max(zTop, zLow), 2.4, 'woodLight', 2.4);
         this.addRamp({ x0: x - 2, x1: x + 2, z0: zTop, z1: zRampBottom, y0: 2.4, y1: 0, baseY: 0, material: 'wood' });
-        // Snow on the deck floor and a low parapet on the two open sides.
+        // Snow dusting on the deck; the deck stays open toward both the ramp and the hill.
         this.boxVisual(x - 1.8, x + 1.8, 2.41, 2.425, Math.min(zTop, zLow) + 0.2, Math.max(zTop, zLow) - 0.2, 'snow');
-        this.addWallBox(x - 2, x + 2, 2.4, 3.25, Math.min(zLow, zTop), Math.min(zLow, zTop) + 0.2, 'wood');
       }
     }
 
@@ -1354,8 +1355,6 @@ export class Level {
         crate(sx * 14, sz * 10, 0, 1.8, 'stoneDark');
       }
     }
-    crate(-11.5, 0, 0, 1.5, 'wood');
-    crate(11.5, 0, 0, 1.5, 'wood');
 
     // Koth point data for Match.
     this.kothPoint = { x: 0, y: 2.2, z: 0, r: 6.3 };
