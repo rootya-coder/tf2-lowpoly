@@ -20,6 +20,10 @@ const BASE_FOV = 68;
 const VIEWMODEL_FOV = 52;
 const AMMO_PICKUP_FRACTION = { small: 0.25, medium: 0.5, large: 1.0 };
 const HEALTH_PICKUP_AMOUNT = { small: 25, medium: 50, large: 100 };
+// Engineer metal is capped at 200. Like stock TF2, ammo boxes also restore
+// 20% / 50% / 100% of max metal (40 / 100 / 200) when picked up by an Engineer.
+const METAL_MAX = 200;
+const AMMO_PICKUP_METAL = { small: 40, medium: 100, large: 200 };
 const SPAWN_SAFE_TIME = 1.0;
 const CHAT_MAX_LENGTH = 160;
 const BOT_ORDER_MS = 60000;
@@ -784,10 +788,21 @@ export class Match {
         this.sfx('pickup', { pos: p, volume: 0.65 });
       } else {
         const frac = AMMO_PICKUP_FRACTION[p.size] || 0.25;
-        const gained = this.restoreAmmo(actor, frac);
-        if (!gained) continue;
+        const gainedAmmo = this.restoreAmmo(actor, frac);
+        // Engineers salvage metal from ammo boxes together with the ammo.
+        // The box is still consumed for its metal when ammo is already full
+        // (and only skipped when both ammo and metal are full).
+        let gainedMetal = 0;
+        if (actor.cls === 'engineer' && actor.metal < METAL_MAX) {
+          gainedMetal = Math.min(AMMO_PICKUP_METAL[p.size] || 0, METAL_MAX - actor.metal);
+          actor.metal += gainedMetal;
+        }
+        if (!gainedAmmo && gainedMetal <= 0) continue;
         this.effects.pickupBurst(new THREE.Vector3(p.x, p.y + 0.6, p.z), 0xf0d075);
         this.sfx('pickup', { pos: p, volume: 0.65, id: 'ammo' });
+        if (gainedMetal > 0 && actor === this.local) {
+          this.emit('notice', { text: `Аммо-ящик: +${gainedMetal} металла`, tone: 'neutral' });
+        }
       }
       p.active = false;
       p.respawnAt = this.time + MATCH.pickupRespawn;

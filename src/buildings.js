@@ -136,6 +136,44 @@ export class BuildingSystem {
     return b;
   }
 
+  // The entrance and exit of one Engineer's teleporter form a pair: an upgrade
+  // bought on either end advances both, and if one end is destroyed the other
+  // drops back to level 1 (stock TF2 behaviour).
+  telePartner(b) {
+    if (!b || (b.type !== 'tele_entrance' && b.type !== 'tele_exit')) return null;
+    const otherType = b.type === 'tele_entrance' ? 'tele_exit' : 'tele_entrance';
+    for (const o of this.buildings.values()) {
+      if (o === b || o.destroyed || o.type !== otherType) continue;
+      if (o.ownerId === b.ownerId && o.team === b.team) return o;
+    }
+    return null;
+  }
+
+  // One teleporter end has been destroyed (shot, sapped, scrapped while carried
+  // or lost with its owner): the surviving end drops to level 1. If the other
+  // end is currently carried by its owner, its hauled record is downgraded too.
+  revertTelePartner(b, includeCarried = false) {
+    if (!b || (b.type !== 'tele_entrance' && b.type !== 'tele_exit')) return;
+    const otherType = b.type === 'tele_entrance' ? 'tele_exit' : 'tele_entrance';
+    for (const o of this.buildings.values()) {
+      if (o === b || o.destroyed || o.type !== otherType) continue;
+      if (o.ownerId !== b.ownerId || o.team !== b.team || o.level <= 1) continue;
+      o.level = 1;
+      o.maxHp = BUILDABLES[o.type].hp[0];
+      o.hp = Math.min(o.hp, o.maxHp);
+      o.model?.setLevel(1);
+      this.updateModelForBuild(o);
+    }
+    if (includeCarried) {
+      const rec = this.hauled.get(b.ownerId);
+      if (rec && rec.team === b.team && rec.type === otherType && rec.level > 1) {
+        rec.level = 1;
+        rec.maxHp = BUILDABLES[rec.type].hp[0];
+        rec.hp = Math.min(rec.hp, rec.maxHp);
+      }
+    }
+  }
+
   destroyBuilding(b, attackerInfo = null, opts = {}) {
     if (!b || b.destroyed) return;
     b.destroyed = true;
@@ -149,6 +187,7 @@ export class BuildingSystem {
       this.match.sfx('explosion', { pos: this.match.local?.isLocal ? null : pos, volume: 0.55, id: b.id });
       if (this.match.isOnline) this.match.emitFx({ type: 'explosion', x: pos.x, y: pos.y, z: pos.z, r: 2.4, color: 0xffb45a });
     }
+    this.revertTelePartner(b, true);
   }
 
   removeBuildingsByOwner(ownerId) {
@@ -224,6 +263,9 @@ export class BuildingSystem {
 
   destroyHauledRecord(rec, { posOverride = null, emitFx = true } = {}) {
     if (!rec) return;
+    // Scrapping or losing a carried teleporter end counts as destroying it:
+    // the other end (if still placed) drops back to level 1.
+    this.revertTelePartner(rec, false);
     const pos = posOverride || new THREE.Vector3(rec.x, rec.y + 0.55, rec.z);
     this.match.effects.explosion(pos, 2.2, 0xffb45a);
     this.match.sfx('explosion', { pos: this.match.local?.isLocal ? null : pos, volume: 0.55, id: `haul:${rec.ownerId}` });
@@ -353,25 +395,41 @@ export class BuildingSystem {
   // Wrench, repair and upgrades
   // ---------------------------------------------------------------------------
 
+  // Returns the single price for the next upgrade step, or null if the wrench
+  // hit must repair instead. Teleporter ends are quoted by the higher end level
+  // so a desynchronised pair is brought back together by one purchase.
+  getUpgradeInfo(b) {
+    if (!b || b.destroyed || b.sapped || b.built < 1 || b.hp < b.maxHp - 0.5 || b.level >= 3) return null;
+    const def = BUILDABLES[b.type];
+    if (!def) return null;
+    const partner = this.telePartner(b);
+    if (partner && (partner.sapped || partner.built < 1 || partner.hp < partner.maxHp - 0.5)) return null;
+    const baseLevel = partner ? Math.max(b.level, partner.level) : b.level;
+    if (baseLevel >= 3) return null;
+    const cost = def.upgradeCost[baseLevel];
+    if (!(cost > 0)) return null;
+    return { cost, nextLevel: baseLevel + 1, partner };
+  }
+
   wrenchAttack(actor, b) {
     if (!actor || !b || !this.buildings.has(b.id)) return false;
     if (actor.cls !== 'engineer' || b.team !== actor.team || !actor.alive) return false;
     if (this.match.isClient) {
       if (actor !== this.match.local) return false;
       let mode = 'repair';
-      const def = BUILDABLES[b.type];
-      if (!b.sapped && b.built >= 1 && b.hp >= b.maxHp - 0.5 && b.level < 3 && actor.metal >= def.upgradeCost[b.level]) {
+      const info = this.getUpgradeInfo(b);
+      if (info && actor.metal >= info.cost) {
         mode = 'upgrade';
-        actor.metal -= def.upgradeCost[b.level];
+        actor.metal -= info.cost;
       }
       this.match.sendClient({ type: 'wrench', buildingId: b.id, mode });
       return true;
     }
     let mode = 'repair';
-    const def = BUILDABLES[b.type];
-    if (!b.sapped && b.built >= 1 && b.hp >= b.maxHp - 0.5 && b.level < 3 && actor.metal >= def.upgradeCost[b.level]) {
+    const info = this.getUpgradeInfo(b);
+    if (info && actor.metal >= info.cost) {
       mode = 'upgrade';
-      actor.metal -= def.upgradeCost[b.level];
+      actor.metal -= info.cost;
     }
     this.applyWrench(b, actor, mode);
     return true;
@@ -379,7 +437,6 @@ export class BuildingSystem {
 
   applyWrench(b, actor, mode = 'repair') {
     if (!b || !this.buildings.has(b.id)) return;
-    const def = BUILDABLES[b.type];
     if (b.sapped) {
       b.sapperHp -= 50;
       if (b.sapperHp <= 0) {
@@ -392,15 +449,25 @@ export class BuildingSystem {
       b.built = Math.min(1, b.built + 0.34);
       this.updateModelForBuild(b);
     }
-    if (mode === 'upgrade' && b.built >= 1 && b.level < 3) {
-      b.level += 1;
-      b.maxHp = def.hp[b.level - 1];
-      b.hp = b.maxHp;
-      b.model.setLevel(b.level);
-      b.model.root.position.set(b.x, b.y, b.z);
-      b.model.root.rotation.y = b.yaw;
-      b.targetId = null;
-      this.match.sfx('build', { pos: this.match.local?.isLocal ? null : new THREE.Vector3(b.x, b.y + 0.5, b.z), volume: 0.55, id: b.id });
+    // One purchase covers the teleporter pair; a malformed/stale upgrade request
+    // falls back to repair instead of granting a free level.
+    const upgrade = mode === 'upgrade' && b.built >= 1 ? this.getUpgradeInfo(b) : null;
+    if (upgrade) {
+      const targets = upgrade.partner ? [b, upgrade.partner] : [b];
+      for (const t of targets) {
+        const tdef = BUILDABLES[t.type];
+        t.level = Math.min(3, Math.max(t.level + 1, upgrade.nextLevel));
+        t.maxHp = tdef.hp[t.level - 1];
+        t.hp = t.maxHp;
+        t.targetId = null;
+        t.model?.setLevel(t.level);
+        if (t.model) {
+          t.model.root.position.set(t.x, t.y, t.z);
+          t.model.root.rotation.y = t.yaw;
+        }
+        this.updateModelForBuild(t);
+        this.match.sfx('build', { pos: this.match.local?.isLocal ? null : new THREE.Vector3(t.x, t.y + 0.5, t.z), volume: 0.55, id: t.id });
+      }
     } else {
       const heal = 35;
       if (b.hp < b.maxHp) b.hp = Math.min(b.maxHp, b.hp + heal);

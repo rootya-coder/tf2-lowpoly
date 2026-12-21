@@ -125,7 +125,7 @@ export const CLASSES = {
     speed: 5.65,
     jump: 6.4,
     desc: 'Строит турель, диспенсер и телепорт. Держит оборону.',
-    tip: 'B — меню построек. Ключ чинит и улучшает постройки.',
+    tip: 'B — меню построек. Ключ чинит и улучшает (апгрейд 200 металла). Аммо-ящики дают металл.',
     weapons: ['shotgun', 'pistol', 'wrench'],
     accent: '#d49a3d',
     hud: 'metal',
@@ -269,22 +269,27 @@ export const WEAPONS = {
 
 export const WEAPON_SLOTS = ['Основное', 'Дополнительное', 'Ближний бой'];
 
+// Stock Team Fortress 2 building economy: Sentry Gun 130, Dispenser 100,
+// Teleporter entrance/exit 50 each; every upgrade step (1→2 and 2→3) costs
+// 200 metal. A teleporter upgrade is bought once and raises both ends one
+// level (see BuildingSystem.applyWrench); losing one end drops the other back
+// to level 1 (see BuildingSystem.destroyBuilding).
 export const BUILDABLES = {
   sentry: {
-    key: 'sentry', name: 'Турель', cost: 130, hp: [150, 180, 216], upgradeCost: [0, 100, 100],
+    key: 'sentry', name: 'Турель', cost: 130, hp: [150, 180, 216], upgradeCost: [0, 200, 200],
     fireDelay: [0.22, 0.18, 0.15], damage: [8, 10, 11], range: 26, rocketDelay: 2.2, rocketDamage: 55,
     rocketRadius: 2.4,
   },
   dispenser: {
-    key: 'dispenser', name: 'Диспенсер', cost: 100, hp: [150, 180, 216], upgradeCost: [0, 100, 100],
+    key: 'dispenser', name: 'Диспенсер', cost: 100, hp: [150, 180, 216], upgradeCost: [0, 200, 200],
     healRate: [10, 15, 20], ammoRate: [10, 16, 22], metalRate: [10, 16, 22], range: 6.5,
   },
   tele_entrance: {
-    key: 'tele_entrance', name: 'Телепорт-вход', cost: 125, hp: [150, 150, 150], upgradeCost: [0, 100, 100],
+    key: 'tele_entrance', name: 'Телепорт-вход', cost: 50, hp: [150, 180, 216], upgradeCost: [0, 200, 200],
     recharge: [5, 3, 1.5],
   },
   tele_exit: {
-    key: 'tele_exit', name: 'Телепорт-выход', cost: 125, hp: [150, 150, 150], upgradeCost: [0, 100, 100],
+    key: 'tele_exit', name: 'Телепорт-выход', cost: 50, hp: [150, 180, 216], upgradeCost: [0, 200, 200],
     recharge: [5, 3, 1.5],
   },
 };
