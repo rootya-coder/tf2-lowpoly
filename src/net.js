@@ -24,18 +24,38 @@ const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CODE_LENGTH = 5;
 const PROBE_COUNT = 4;
 const PROBE_SPACING_MS = 100;
-const HOST_PROBE_TIMEOUT_MS = 7500;
-const CLIENT_TIMEOUT_MS = 14000;
+// ConnectMQ's public broker was measured at 1.0-2.4 s to the first echo in
+// normal conditions, but 7.4 s under load (WS open 3.6 s, CONNACK 4.4 s,
+// SUBACK 6.7 s). Keep generous ceilings so a slow CONNACK/SUBACK does not fail
+// an otherwise usable relay. Probes run in parallel, so a fast broker still
+// wins immediately.
+const HOST_PROBE_TIMEOUT_MS = 12000;
+// A guest joining the public broker needed ~19.6 s under load (one mqtt.js
+// reconnect after a slow CONNACK), so leave room for a couple of retries
+// instead of failing with "Комната не найдена" just before the first world.
+const CLIENT_TIMEOUT_MS = 32000;
 const LOBBY_BEACON_MS = 2000;
 const LOBBY_STALE_MS = 10000;
 const MAX_HUMANS = 18;
 
+// The first character of a room code is the relay key, so every entry needs a
+// unique single-character key from CODE_ALPHABET. The host probes all relays in
+// parallel and keeps the first one that passes a real echo round-trip; the
+// others are fallbacks for networks where the primary one is blocked or down.
+// ConnectMQ is the verified working public broker (WSS 8084, path /mqtt).
 const DEFAULT_RELAYS = [
+  { key: 'C', name: 'ConnectMQ', url: 'wss://broker.connectmq.com:8084/mqtt' },
   { key: 'E', name: 'EMQX', url: 'wss://broker.emqx.io:8084/mqtt' },
   { key: 'H', name: 'HiveMQ', url: 'wss://broker.hivemq.com:8884/mqtt' },
   { key: 'M', name: 'Mosquitto', url: 'wss://test.mosquitto.org:8081/mqtt' },
   { key: 'T', name: 'Eclipse', url: 'wss://mqtt.eclipseprojects.io/mqtt' },
 ];
+
+function joinWithOr(items) {
+  const list = items.filter(Boolean);
+  if (list.length <= 1) return list.join('');
+  return `${list.slice(0, -1).join(', ')} или ${list[list.length - 1]}`;
+}
 
 function randomId(length = 14) {
   const bytes = new Uint8Array(length);
@@ -92,6 +112,11 @@ export class Network {
     this.hostMode = gameMode === 'koth' ? 'koth' : 'ctf';
     this.lobbyHumans = 1;
     this._lobbyTimer = null;
+    // Set once the host publishes `world {type:'end'}` on this connection. A
+    // guest must never auto-recover from that state, only from a transient loss.
+    this.hostEnded = false;
+    this.lastStatus = '';
+    this._listeners = new Map();
 
     this.onClientMessage = null;
     this.onWorld = null;
@@ -103,6 +128,40 @@ export class Network {
     this._connectReject = null;
     this._connectTimer = null;
     this._connectFinished = false;
+  }
+
+  // Extra observers for the app shell (match.js keeps using the single callbacks
+  // above). `on(event, fn)` returns an unsubscribe function. Events:
+  //   'status' (connected | reconnecting | disconnected | closed | host-ended)
+  //   'world'  (fresh world snapshot received from the host)
+  on(event, fn) {
+    if (typeof fn !== 'function') return () => {};
+    let set = this._listeners.get(event);
+    if (!set) { set = new Set(); this._listeners.set(event, set); }
+    set.add(fn);
+    return () => this.off(event, fn);
+  }
+
+  off(event, fn) {
+    const set = this._listeners.get(event);
+    if (set) set.delete(fn);
+  }
+
+  _emit(event, ...args) {
+    const set = this._listeners.get(event);
+    if (!set || !set.size) return;
+    for (const fn of [...set]) {
+      try { fn(...args); } catch (err) { console.warn(`[net] ${event} listener failed`, err); }
+    }
+  }
+
+  // Single funnel for connection state: match.js gets onStatus first (it emits
+  // netLost for the client), then any extra 'status' observers run.
+  _status(status) {
+    if (this.closed) return;
+    this.lastStatus = status;
+    try { this.onStatus?.(status); } catch (err) { console.warn('[net] onStatus failed', err); }
+    this._emit('status', status);
   }
 
   connect() {
@@ -139,9 +198,10 @@ export class Network {
       this._acceptHost(result);
     }).catch(() => {
       state.aborted = true;
+      const names = this.relays.map((r) => r.name || r.key).join(', ');
       this._failConnect(new Error(
-        'Не удалось подключиться к публичным MQTT-relay (EMQX, HiveMQ, Mosquitto, Eclipse). ' +
-        'Проверьте интернет или попробуйте позже.',
+        `Не удалось подключиться к публичным MQTT-relay (${names}). ` +
+        'Проверьте интернет, попробуйте позже или укажите свой брокер через ?relay=wss://…',
       ));
     });
   }
@@ -234,7 +294,7 @@ export class Network {
         client = mqtt.connect(relay.url, {
           clientId: `tf2lp_${randomId(12)}`,
           clean: true,
-          connectTimeout: 5000,
+          connectTimeout: 10000,
           reconnectPeriod: 2000,
           resubscribe: true,
           keepalive: 25,
@@ -320,8 +380,9 @@ export class Network {
     }
     const relay = this.relays.find((r) => r.key === this.roomCode[0]);
     if (!relay) {
+      const keys = this.relays.map((r) => r.key);
       this._failConnect(new Error(
-        'Не удалось определить relay по коду комнаты. Проверьте код — он начинается с буквы E, H, M или T.',
+        `Не удалось определить relay по коду комнаты. Проверьте код — он начинается с буквы ${joinWithOr(keys)}.`,
       ));
       return;
     }
@@ -333,7 +394,7 @@ export class Network {
       client = mqtt.connect(relay.url, {
         clientId: `tf2lp_${randomId(12)}`,
         clean: true,
-        connectTimeout: 6000,
+        connectTimeout: 10000,
         reconnectPeriod: 2500,
         resubscribe: true,
         keepalive: 25,
@@ -400,23 +461,19 @@ export class Network {
       this._handleMessage(topic, payload);
     });
     client.on('connect', () => {
-      if (this.closed) return;
       this.connected = true;
-      this.onStatus?.('connected');
+      this._status('connected');
     });
     client.on('reconnect', () => {
-      this.onStatus?.('reconnecting');
+      this._status('reconnecting');
     });
     client.on('offline', () => {
       this.connected = false;
-      if (!this.closed) this.onStatus?.('disconnected');
+      this._status('disconnected');
     });
     client.on('close', () => {
       this.connected = false;
-      if (!this.closed) {
-        if (host) this.onStatus?.('closed');
-        else this.onStatus?.('closed');
-      }
+      this._status('closed');
     });
     client.on('error', (err) => {
       this.lastError = err?.message || 'relay error';
@@ -431,12 +488,16 @@ export class Network {
     if (topic === `${base}/world`) {
       if (data.type === 'end') {
         this.lastWorld = null;
-        this.onStatus?.('host-ended');
+        this.hostEnded = true;
+        this._status('host-ended');
         return;
       }
       if (data.type !== 'world') return;
       this.lastWorld = data;
-      this.onWorld?.(data);
+      // Let match.js apply the snapshot first, then tell the app shell that a
+      // fresh world arrived (used to leave the "connection lost" overlay).
+      try { this.onWorld?.(data); } catch (err) { console.warn('[net] onWorld failed', err); }
+      this._emit('world', data);
       return;
     }
     if (topic === `${base}/direct`) {
@@ -521,6 +582,7 @@ export class Network {
     this.connected = false;
     this.connecting = false;
     this.client = null;
+    this._listeners.clear();
     this._stopLobbyBeacon();
     if (this._connectTimer) { clearTimeout(this._connectTimer); this._connectTimer = null; }
     this._connectResolve = null;
@@ -598,7 +660,7 @@ export class Lobby {
       client = mqtt.connect(relay.url, {
         clientId: `tf2lobby_${randomId(12)}`,
         clean: true,
-        connectTimeout: 6000,
+        connectTimeout: 10000,
         reconnectPeriod: 3000,
         resubscribe: true,
         keepalive: 30,

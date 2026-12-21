@@ -67,6 +67,7 @@ export class UI {
     this._nickErrorTimer = null;
     this._lastAbilityKey = '';
     this._lastBuildKey = '';
+    this._lastHaulKey = '';
     this._lastSpyKey = '';
     this._lastHudClass = '';
     this.els = {
@@ -765,7 +766,7 @@ export class UI {
       pyro: '<span><kbd>ПКМ</kbd> воздушный толчок</span>',
       demoman: '<span><kbd>ПКМ</kbd> детонация липучек</span>',
       heavy: '<span><kbd>ЛКМ</kbd> раскрутить пулемёт</span>',
-      engineer: '<span><kbd>B</kbd> меню построек</span><span><kbd>Ключ</kbd> ремонт и улучшение</span>',
+      engineer: '<span><kbd>B</kbd> меню построек</span><span><kbd>Ключ</kbd> ремонт и улучшение</span><span><kbd>ПКМ</kbd> по своей постройке — перенести/разобрать</span>',
       medic: '<span><kbd>ПКМ</kbd> убер-заряд</span>',
       sniper: '<span><kbd>ПКМ</kbd> оптика</span>',
       spy: '<span><kbd>B</kbd> маскировка</span><span><kbd>ПКМ</kbd> плащ</span><span><kbd>2</kbd> сапёр</span>',
@@ -775,6 +776,9 @@ export class UI {
 
   hintForClass(hud) {
     const c = hud.cls;
+    // Engineer carrying a picked-up building: aim with the ghost, LMB places it,
+    // RMB destroys it. Build-menu keys are suspended by the match logic while hauling.
+    if (c.key === 'engineer' && hud.hauled) return 'Перенос: ЛКМ — поставить · ПКМ — разобрать · B/1–3 недоступны';
     if (c.key === 'engineer' && hud.buildMenuOpen) return 'B — закрыть · ЛКМ — поставить выбранное · ПКМ — отмена';
     if (c.key === 'spy' && hud.spyMenuOpen) return '1–9 — выбрать маскировку · B — закрыть';
     return c.tip;
@@ -843,6 +847,30 @@ export class UI {
   }
 
   updateBuildBar(hud, match) {
+    // A hauled building takes over the bottom-center build slot: the build menu
+    // is unavailable while carrying, so the same bar shows what is in hand.
+    const hauled = hud.cls?.key === 'engineer' && hud.hauled ? hud.hauled : null;
+    if (hauled) {
+      this.els.buildBar.classList.remove('hidden');
+      this.els.buildBar.classList.add('build-bar--haul');
+      this._lastBuildKey = '';
+      const maxHp = Number(hauled.maxHp) > 0 ? Number(hauled.maxHp) : 0;
+      const hp = maxHp > 0 ? clamp(Number(hauled.hp) || 0, 0, maxHp) : 0;
+      const built = Number.isFinite(Number(hauled.built)) ? clamp(Number(hauled.built), 0, 1) : 1;
+      const key = `haul|${hauled.type}|${hauled.level}|${Math.round(hp)}|${maxHp}|${Math.round(built * 100)}`;
+      if (key === this._lastHaulKey) return;
+      this._lastHaulKey = key;
+      const def = BUILDABLES[hauled.type];
+      const name = def?.name || 'Постройка';
+      const level = clamp(Math.round(Number(hauled.level) || 1), 1, 3);
+      const hpPct = maxHp > 0 ? (hp / maxHp) * 100 : 100;
+      const hpText = maxHp > 0 ? `<span class="haul-bar__hp">${Math.round(hp)} / ${Math.round(maxHp)}</span>` : '';
+      const builtNote = built < 0.995 ? `<span class="haul-bar__built">сборка ${Math.round(built * 100)}%</span>` : '';
+      this.els.buildBar.innerHTML = `<span class="haul-bar__kicker">В руках</span><span class="haul-bar__name">${name}<small>ур. ${level}</small></span><span class="haul-bar__meter" aria-hidden="true"><i style="width:${hpPct.toFixed(0)}%"></i></span>${hpText}${builtNote}`;
+      return;
+    }
+    this._lastHaulKey = '';
+    this.els.buildBar.classList.remove('build-bar--haul');
     const open = !!hud.buildMenuOpen;
     this.els.buildBar.classList.toggle('hidden', !open);
     if (!open) return;
@@ -1093,6 +1121,7 @@ export class UI {
     const seen = new Set();
     const camPos = camera.position;
     const tmp = new THREE.Vector3();
+    const candidates = [];
     for (const actor of match.actorList) {
       if (actor === match.local || !actor.alive) continue;
       const appCls = actor.appearanceClass || actor.cls;
@@ -1132,13 +1161,76 @@ export class UI {
       const bar = node.querySelector('.nametag__bar');
       bar.style.display = isEnemy ? 'none' : '';
       if (!isEnemy) node.querySelector('.nametag__bar i').style.width = `${clamp(actor.hp / (actor.maxHp * 1.5), 0, 1) * 100}%`;
-      node.style.transform = `translate(-50%, -100%) translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
-      node.style.opacity = String(clamp(1.15 - dist / 72, 0.35, 1));
-      seen.add(actor.id);
+      // Keep distant tags readable: enemies stay a little brighter than before
+      // so a name never drops into the background at the far end of its range.
+      node.style.opacity = (isEnemy ? clamp(1.28 - dist / 78, 0.66, 1) : clamp(1.18 - dist / 84, 0.45, 1)).toFixed(2);
+      node.style.display = '';
+      candidates.push({ actor, node, dist, x, y });
+    }
+
+    if (candidates.length) {
+      // HUD panels are painted above the nametag layer: never fan a tag underneath them.
+      const placed = [];
+      for (const sel of ['.hud-top', '.killfeed', '.hud-left', '.hud-right', '.hud-center-bottom', '#chat-panel:not(.hidden)']) {
+        const panel = document.querySelector(sel);
+        if (!panel) continue;
+        const r = panel.getBoundingClientRect();
+        if (r.width > 1 && r.height > 1) placed.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+      }
+      // Measure once, after all text/style writes, to avoid per-tag layout thrash.
+      for (const c of candidates) {
+        c.w = c.node.offsetWidth || 84;
+        c.h = c.node.offsetHeight || 32;
+      }
+      // Nearest actors keep their natural spot; farther ones yield to them.
+      candidates.sort((a, b) => (a.dist - b.dist) || (a.actor.id < b.actor.id ? -1 : a.actor.id > b.actor.id ? 1 : 0));
+      const GAP = 5; // px between neighbouring boxes (breathing room between stacked tags)
+      const EDGE = 4; // keep tags inside the viewport
+      const MAX_ROWS_UP = 4;
+      const MAX_ROWS_DOWN = 3;
+      const SIDE = 8; // extra px between a sideways-shifted tag and its anchor column
+      for (const c of candidates) {
+        const w = c.w, h = c.h;
+        const rowH = h + GAP;
+        const baseX = clamp(c.x, EDGE + w / 2, width - EDGE - w / 2);
+        const side = w / 2 + SIDE;
+        // Slots ordered by how far they move the tag from its actor's real anchor:
+        // the exact spot first, then rows above/below, shifted sideways if needed.
+        const slots = [];
+        const addSlot = (dx, row) => {
+          const cx = baseX + dx;
+          if (cx - w / 2 < EDGE || cx + w / 2 > width - EDGE) return;
+          const top = c.y + row * rowH - h;
+          if (top < EDGE || top + h > height - EDGE) return;
+          slots.push({ cx, top, cost: Math.hypot(dx, row * rowH) });
+        };
+        addSlot(0, 0);
+        addSlot(-side, 0);
+        addSlot(side, 0);
+        for (let row = 1; row <= Math.max(MAX_ROWS_UP, MAX_ROWS_DOWN); row++) {
+          if (row <= MAX_ROWS_UP) { addSlot(0, -row); addSlot(-side, -row); addSlot(side, -row); }
+          if (row <= MAX_ROWS_DOWN) { addSlot(0, row); addSlot(-side, row); addSlot(side, row); }
+        }
+        slots.sort((a, b) => a.cost - b.cost);
+        let chosen = null;
+        for (const s of slots) {
+          const left = s.cx - w / 2, right = s.cx + w / 2;
+          let clash = false;
+          for (const b of placed) {
+            if (left < b.right + GAP && right > b.left - GAP && s.top < b.bottom + GAP && s.top + h > b.top - GAP) { clash = true; break; }
+          }
+          if (!clash) { chosen = s; break; }
+        }
+        // No free slot within the drift limit: hide this tag for the frame rather
+        // than stacking it on top of a neighbour (farthest actors drop out first).
+        if (!chosen) { c.node.style.display = 'none'; continue; }
+        placed.push({ left: chosen.cx - w / 2, top: chosen.top, right: chosen.cx + w / 2, bottom: chosen.top + h });
+        c.node.style.transform = `translate(-50%, -100%) translate(${chosen.cx.toFixed(1)}px, ${(chosen.top + h).toFixed(1)}px)`;
+        seen.add(c.actor.id);
+      }
     }
     for (const [id, node] of this.nameTags) {
       if (!seen.has(id)) node.style.display = 'none';
-      else node.style.display = '';
     }
   }
 

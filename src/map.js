@@ -83,6 +83,11 @@ const MATERIALS = {
 
 const BASIC_MATERIALS = new Set(['glowWarm', 'glowGreen', 'windowLit', 'cloud']);
 const NO_SHADOW_MATERIALS = new Set(['grass', 'grassDark', 'grassLight', 'path', 'dirt', 'cloud', 'wheat', 'riverBed']);
+// Thin overlays that sit on top of structural surfaces (paths, dirt, snow
+// dustings, banners, windows). They get a stronger negative polygon offset than
+// the floor_* materials underneath, so the floor can never poke through them at
+// grazing angles or at a distance (which looked like flickering ground).
+const OVERLAY_MATERIALS = new Set(['path', 'dirt', 'snow']);
 
 function rng(seed) {
   let a = seed >>> 0;
@@ -273,6 +278,10 @@ export class Level {
       mat.polygonOffset = true;
       mat.polygonOffsetFactor = -1;
       mat.polygonOffsetUnits = -1;
+    } else if (OVERLAY_MATERIALS.has(base)) {
+      mat.polygonOffset = true;
+      mat.polygonOffsetFactor = -2;
+      mat.polygonOffsetUnits = -3;
     }
     mat.name = name;
     this.materials[name] = mat;
@@ -362,7 +371,11 @@ export class Level {
       for (let i = 0; i < count; i++) {
         const za = z0 + dz * i;
         const zb = z0 + dz * (i + 1);
-        const top = y0 + dy * (i + 1);
+        // The last step of an ascending ramp would otherwise have its top
+        // exactly coplanar with the destination floor (e.g. the KotH plateau).
+        // Tuck that visual step a couple of centimetres under the landing
+        // surface; the walk surface stays the smooth ramp collider.
+        const top = y0 + dy * (i + 1) - (i === count - 1 && y1 > y0 ? 0.02 : 0);
         if (top > baseY + 0.02) {
           const geo = new THREE.BoxGeometry(x1 - x0, top - baseY, Math.abs(zb - za) + 0.0001);
           geo.translate((x0 + x1) / 2, (baseY + top) / 2, (za + zb) / 2);
@@ -380,7 +393,11 @@ export class Level {
         const hb = y0 + (y1 - y0) * ((zb - z0) / (z1 - z0));
         const top = Math.min(ha, hb) - 0.16;
         if (top > baseY + 0.03) {
-          this.walls.push({ x0, x1, y0: baseY, y1: top, z0: Math.min(za, zb), z1: Math.max(za, zb) });
+          // `ramp: true` lets resolveCircle skip these under-ramp support
+          // walls while the actor is actually walking on the ramp surface.
+          // Without that, steep ramps (water stairs, battlement stairs) pushed
+          // the walker out at each segment seam and climbing required jumping.
+          this.walls.push({ x0, x1, y0: baseY, y1: top, z0: Math.min(za, zb), z1: Math.max(za, zb), ramp: true });
         }
       }
     }
@@ -389,6 +406,16 @@ export class Level {
   rampHeight(r, z) {
     const t = Math.max(0, Math.min(1, (z - r.z0) / (r.z1 - r.z0)));
     return r.y0 + (r.y1 - r.y0) * t;
+  }
+
+  rampSurfaceAt(x, z, maxY = Infinity) {
+    let best = -Infinity;
+    for (const r of this.ramps) {
+      if (x < r.x0 - EPS || x > r.x1 + EPS || z < r.z0 - EPS || z > r.z1 + EPS) continue;
+      const h = this.rampHeight(r, z);
+      if (h <= maxY + EPS && h > best) best = h;
+    }
+    return best === -Infinity ? null : best;
   }
 
   // ---- collision queries ------------------------------------------------------
@@ -413,10 +440,22 @@ export class Level {
   }
 
   resolveCircle(x, z, feet, height, radius) {
+    // `feet` belongs to the position before this step; remember it so ramp
+    // support walls are tested against the surface the actor is standing on.
+    const refX = x, refZ = z;
     let px = x, pz = z;
     const head = feet + height;
     for (let pass = 0; pass < 2; pass++) {
       for (const w of this.walls) {
+        if (w.ramp) {
+          // Support walls are only a barrier for actors below the ramp wedge.
+          // A walker on the ramp (feet on its surface) must pass over seams.
+          // Feet are sampled at the start of the step, so use the ramp height
+          // there rather than at the already moved candidate position (which
+          // is higher up a steep slope by up to speed*dt).
+          const surf = this.rampSurfaceAt(refX, refZ, feet + 0.6) ?? this.rampSurfaceAt(px, pz, feet + 0.6);
+          if (surf !== null && feet >= surf - 0.3) continue;
+        }
         if (feet >= w.y1 - 0.02 || head <= w.y0 + 0.02) continue;
         const cx = Math.max(w.x0, Math.min(px, w.x1));
         const cz = Math.max(w.z0, Math.min(pz, w.z1));
@@ -722,18 +761,30 @@ export class Level {
   buildClouds() {
     const r = rng(7331);
     this.cloudGroup = new THREE.Group();
-    const mat = new THREE.MeshStandardMaterial({ color: this.mapId === 'koth' ? 0xe2e6e7 : 0xf2e2cf, roughness: 1, flatShading: true, fog: false, transparent: true, opacity: 0.92 });
+    // Soft cumulus puffs made of overlapping rounded low-poly blobs. Earlier
+    // versions used a few large flattened icosahedra which read as dark flying
+    // saucers against the sky. Keep them bright with a touch of self-illumination
+    // so the shaded undersides stay cloud-coloured on both maps.
+    const cloudColor = this.mapId === 'koth' ? 0xf4f7fa : 0xfff1de;
+    const mat = new THREE.MeshStandardMaterial({
+      color: cloudColor, emissive: this.mapId === 'koth' ? 0xb9c6d2 : 0xd6b999, emissiveIntensity: 0.42,
+      roughness: 1, metalness: 0, flatShading: true, fog: false, transparent: true, opacity: 0.9,
+    });
     for (let i = 0; i < 9; i++) {
       const c = new THREE.Group();
-      const parts = 3 + Math.floor(r() * 3);
+      const parts = 6 + Math.floor(r() * 3);
       for (let j = 0; j < parts; j++) {
-        const g = new THREE.IcosahedronGeometry(5 + r() * 5, 0);
-        g.scale(1.7, 0.58, 1.0);
+        const mid = 1 - Math.abs(j - (parts - 1) / 2) / ((parts - 1) / 2);
+        const rad = 2.6 + r() * 2.4 + mid * 2.2;
+        const g = new THREE.IcosahedronGeometry(rad, 1);
+        g.scale(1.12, 0.8, 1.0);
         const m = new THREE.Mesh(g, mat);
-        m.position.set((j - parts / 2) * 5 + r() * 3, r() * 2, r() * 3);
+        const spreadX = (j - (parts - 1) / 2) * 3.3;
+        m.position.set(spreadX + (r() - 0.5) * 1.6, mid * 2.4 + r() * 1.6, (r() - 0.5) * 4.2);
+        m.rotation.set(r() * 0.5, r() * Math.PI, r() * 0.3);
         c.add(m);
       }
-      c.position.set(-180 + r() * 360, 55 + r() * 24, -170 + r() * 340);
+      c.position.set(-180 + r() * 360, 58 + r() * 22, -170 + r() * 340);
       c.userData.speed = 0.35 + r() * 0.4;
       this.cloudGroup.add(c);
     }
@@ -784,7 +835,9 @@ export class Level {
     for (const s of [-1, 1]) {
       const z0 = s * 14 - 0.33, z1 = s * 14 + 0.33;
       for (const [xa, xb] of bankSegments) {
-        this.addWallBox(xa, xb, MAP.riverBedY - 0.1, 0, z0, z1, 'stoneDark');
+        // Top kept 3 cm below the grass lip so the stone bank wall and the
+        // grass floor no longer expose two coplanar top faces at y=0.
+        this.addWallBox(xa, xb, MAP.riverBedY - 0.1, -0.03, z0, z1, 'stoneDark');
       }
       for (const side of [-1, 1]) {
         const x0 = side * 24.5 - 2.5, x1 = side * 24.5 + 2.5;
@@ -891,6 +944,10 @@ export class Level {
         x0: side * 7.8, x1: side * 10.2, z0: S * 38, z1: z30, y0: 0, y1: MAP.battlementY,
         baseY: 0, material: 'wood', support: true,
       });
+      // Top landing where the stairs meet the battlement. Without it the ramp
+      // reached y=4.8 only at z=30 (inside the gatehouse shoulder wall), so the
+      // walker collided with that wall while still about 20 cm below its top.
+      this.addFloorBox(side * 7.8, side * 10.2, S * 30, S * 30.8, MAP.battlementY, 'wood', 0.3);
       // Battlement stair railings: slim posts.
       for (let k = 0; k < 7; k++) {
         const z = S * (30.4 + k * 1.15);
@@ -912,8 +969,11 @@ export class Level {
 
     // ------------------------------------------------- structural perimeter walls
     // Gatehouse shoulders (solid).
-    this.addWallBox(-16.5, -2.5, 0, MAP.battlementY - 0.04, Math.min(zFront, z30), Math.max(zFront, z30), 'wall');
-    this.addWallBox(2.5, 16.5, 0, MAP.battlementY - 0.04, Math.min(zFront, z30), Math.max(zFront, z30), 'wall');
+    // Shoulders stop at the underside of the battlement slab (4.8 - 0.4).
+    // Previously they reached 4.76 and overlapped the slab's front/side faces
+    // (two different materials on the same plane => flickering band).
+    this.addWallBox(-16.5, -2.5, 0, MAP.battlementY - 0.4, Math.min(zFront, z30), Math.max(zFront, z30), 'wall');
+    this.addWallBox(2.5, 16.5, 0, MAP.battlementY - 0.4, Math.min(zFront, z30), Math.max(zFront, z30), 'wall');
     // Gate lintel.
     this.addWallBox(-2.5, 2.5, 3.5, MAP.battlementY - 0.04, Math.min(S * 22, S * 22 + 0.45), Math.max(S * 22, S * 22 + 0.45), 'stone');
     // Front parapet of the battlement.
@@ -929,8 +989,16 @@ export class Level {
     }
 
     // Basement perimeter (below ground).
+    // The retaining wall must meet the ground-floor slabs, not overlap them:
+    // under the side halls and the spawn house it stops at the slab underside
+    // (-0.4); only the stairwell opening (z 39..47) keeps the full wall up to
+    // y=0. Stacking wall / slab / upper wall removes coplanar tops at y=0.
     for (const side of [-1, 1]) {
-      this.addWallBox(side * 16.25 - 0.25, side * 16.25 + 0.25, MAP.basementY - 0.15, 0, Math.min(z34, z56), Math.max(z34, z56), 'stoneDark');
+      const wx0 = side * 16.25 - 0.25, wx1 = side * 16.25 + 0.25;
+      const low = MAP.basementY - 0.15;
+      this.addWallBox(wx0, wx1, low, -0.4, Math.min(S * 34, S * 39), Math.max(S * 34, S * 39), 'stoneDark');
+      this.addWallBox(wx0, wx1, low, 0, Math.min(S * 39, S * 47), Math.max(S * 39, S * 47), 'stoneDark');
+      this.addWallBox(wx0, wx1, low, -0.4, Math.min(S * 47, S * 56), Math.max(S * 47, S * 56), 'stoneDark');
     }
     this.addWallBox(-16.5, 16.5, MAP.basementY - 0.15, 0, Math.min(z56, z56 + 0.5), Math.max(z56, z56 + 0.5), 'stoneDark');
     for (const [a, b] of [[-16.5, -9.6], [-6.4, 6.4], [9.6, 16.5]]) {
@@ -1026,27 +1094,33 @@ export class Level {
     }
 
     // Banners beside the gate.
+    // These sit 2-3 cm in FRONT of the gatehouse facade, toward the arena.
+    // (Previously their centres used +S*22.06, i.e. they were buried inside the
+    // 2.5..16.5 shoulder wall and could only show through via depth bias.)
     for (const side of [-1, 1]) {
       const bx = side * 8.4;
       const g = new THREE.BoxGeometry(2.25, 3.0, 0.08);
-      g.translate(bx, 2.35, S * 22.06);
+      g.translate(bx, 2.35, S * 21.94);
       this.addGeo(banner, g);
       const trim = new THREE.BoxGeometry(2.45, 0.16, 0.12);
-      trim.translate(bx, 3.92, S * 22.08);
+      trim.translate(bx, 3.92, S * 21.93);
       this.addGeo('woodDark', trim);
       const emblem2 = new THREE.BoxGeometry(0.82, 0.62, 0.06);
-      emblem2.translate(bx, 2.4, S * 22.12);
+      emblem2.translate(bx, 2.4, S * 21.885);
       this.addGeo('cream', emblem2);
       const handle2 = new THREE.TorusGeometry(0.28, 0.07, 4, 8, Math.PI);
       handle2.rotateX(Math.PI / 2);
-      handle2.translate(bx, 2.86, S * 22.12);
+      handle2.translate(bx, 2.86, S * 21.885);
       this.addGeo('cream', handle2);
     }
 
     // Crenels along the outer walls.
     for (const side of [-1, 1]) {
       for (let z = 31.5; z <= 55; z += 3.2) {
-        this.boxVisual(side * 16.25 - 0.33, side * 16.25 + 0.33, 5.2, 5.85, S * z - 0.6, S * z + 0.6, 'wallLight');
+        // Start 4 cm above the outer wall / spawn-roof underside (y=5.2):
+        // coplanar bottoms of wallLight crenels and the woodDark roof soffit
+        // flickered from inside the spawn house.
+        this.boxVisual(side * 16.25 - 0.33, side * 16.25 + 0.33, 5.24, 5.85, S * z - 0.6, S * z + 0.6, 'wallLight');
       }
     }
     // Wooden beams / half-timber accents on courtyard-facing outer walls.
@@ -1091,10 +1165,12 @@ export class Level {
     this.lanternPost(12.5, 0, S * 50.5, 2.3, 'glowWarm');
 
     // Small lit windows on the gatehouse.
+    // Real geometry in front of the facade: x=±11.2 and ±13.8 leave the banner
+    // strip (|x| 7.275..9.525) clear. They used to be buried at x=±7/±12.
     for (const side of [-1, 1]) {
-      for (const x of [side * 7, side * 12]) {
+      for (const x of [side * 11.2, side * 13.8]) {
         const g = new THREE.BoxGeometry(0.9, 0.8, 0.1);
-        g.translate(x, 3.1, S * 22.07);
+        g.translate(x, 3.1, S * 21.96);
         this.addGeo('window', g);
       }
     }
@@ -1105,10 +1181,12 @@ export class Level {
     this.root.add(intelLight);
     this.lights.push({ light: intelLight, base: 13, phase: S * 1.7 });
 
-    // Spawn points and flag data.
-    const yaw = S > 0 ? 0 : Math.PI;
+    // Spawn points and flag data. Every spawn faces the doorway in the middle
+    // of the front wall instead of staring into the wall beside it.
+    const doorX = 0, doorZ = S * 46.2;
     for (const x of [-8, 0, 8]) {
       for (const z of [S * 50, S * 52.4, S * 54.3]) {
+        const yaw = Math.atan2(-(doorX - x), -(doorZ - z));
         this.spawnPoints[team].push({ x, y: 0, z, yaw });
       }
     }
@@ -1289,8 +1367,11 @@ export class Level {
       this.addWallBox(11, 11.5, 0, 4.1, zMin, zMax, 'wall');
       const f0 = Math.min(S * 31.8, S * 32.2);
       const f1 = Math.max(S * 31.8, S * 32.2);
-      this.addWallBox(-11.5, -3, 0, 4.1, f0, f1, 'wallDark');
-      this.addWallBox(3, 11.5, 0, 4.1, f0, f1, 'wallDark');
+      // Butt the front wall against the inside faces of the side walls (x=±11).
+      // Extending it to ±11.5 made wallDark and wall share the corner faces
+      // (inside and outside) causing visible z-fighting at the spawn corners.
+      this.addWallBox(-11, -3, 0, 4.1, f0, f1, 'wallDark');
+      this.addWallBox(3, 11, 0, 4.1, f0, f1, 'wallDark');
       this.addWallBox(-3, 3, 3.0, 4.1, f0, f1, 'wallDark');
       this.addCeilingBox(-11.5, 11.5, zMin, zMax, 4.1, 'snow', 0.35);
       // Team-colored door frame and banners facing the arena.
@@ -1309,10 +1390,14 @@ export class Level {
       lamp.position.set(0, 3.4, S * 37.5);
       this.root.add(lamp);
       this.lights.push({ light: lamp, base: 3.2, phase: S * 1.4 });
-      // Spawn points and resupply room.
+      // Spawn points and resupply room. All of them face the central doorway
+      // (x in [-3; 3]) rather than the side wall next to their column.
+      const doorX = 0, doorZ = S * 32.0;
       for (const x of [-7, 0, 7]) {
         for (const zAbs of [36.4, 39.1, 41.7]) {
-          this.spawnPoints[team].push({ x, y: 0, z: S * zAbs, yaw });
+          const z = S * zAbs;
+          const yaw = Math.atan2(-(doorX - x), -(doorZ - z));
+          this.spawnPoints[team].push({ x, y: 0, z, yaw });
         }
       }
       this.spawnRooms[team] = { x0: -11, x1: 11, z0: Math.min(S * 32.2, S * 43.8), z1: Math.max(S * 32.2, S * 43.8) };
@@ -1742,6 +1827,21 @@ export class Level {
         else o.material?.dispose?.();
       }
     });
+    // THREE keeps each shadow-casting light's render target (2048² colour +
+    // depth texture here) in WebGL memory until it is explicitly disposed.
+    // Removing the level root is not enough, so switching CTF <-> KotH on the
+    // landing used to leak two textures per click.
+    const sun = this.sunLight;
+    if (sun) {
+      if (sun.shadow) {
+        sun.shadow.map?.dispose?.();
+        sun.shadow.map = null;
+        sun.shadow.mapPass?.dispose?.();
+        sun.shadow.mapPass = null;
+      }
+      sun.dispose?.();
+    }
+    this.sunLight = null;
     if (this.scene.fog === this.fog) this.scene.fog = null;
     this.lights = [];
   }

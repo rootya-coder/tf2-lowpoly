@@ -20,6 +20,10 @@ export class BuildingSystem {
   constructor(match) {
     this.match = match;
     this.buildings = new Map();
+    // Buildings picked up for relocation (Engineer hauling). Keyed by owner id:
+    // while carried a building is removed from the world but keeps its level,
+    // health and construction progress until it is placed again.
+    this.hauled = new Map();
     this.nextId = 1;
     this.root = new THREE.Group();
     this.root.name = 'Buildings';
@@ -62,6 +66,10 @@ export class BuildingSystem {
     let n = 0;
     for (const b of this.buildings.values()) if (b.ownerId === ownerId && b.type === type) n++;
     return n;
+  }
+
+  getHauled(ownerId) {
+    return this.hauled.get(ownerId) || null;
   }
 
   canPlace(actor, type, x, z, y = null) {
@@ -147,6 +155,166 @@ export class BuildingSystem {
     for (const b of [...this.buildings.values()]) {
       if (b.ownerId === ownerId) this.destroyBuilding(b, null, { quiet: false });
     }
+    const carried = this.hauled.get(ownerId);
+    if (carried) {
+      this.hauled.delete(ownerId);
+      this.destroyHauledRecord(carried);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Hauling and demolition (right mouse button on an own building).
+  // A carried building leaves the world, keeps its stats and is placed back by
+  // the Engineer with primary fire. Pressing alt-fire while carrying scrapped
+  // it (explodes like a destroyed building). Sapped buildings cannot be moved.
+  // ---------------------------------------------------------------------------
+
+  canHaul(actor, b) {
+    if (!actor || !actor.alive || actor.cls !== 'engineer') return false;
+    if (!b || b.destroyed || !this.buildings.has(b.id)) return false;
+    if (b.ownerId !== actor.id || b.team !== actor.team) return false;
+    if (b.sapped) return false;
+    if (this.hauled.has(actor.id)) return false;
+    const dist = Math.hypot(b.x - actor.pos.x, b.z - actor.pos.z);
+    if (dist > 3.8) return false;
+    if (Math.abs(b.y - actor.pos.y) > 2.6) return false;
+    return true;
+  }
+
+  notifyOwner(actor, text, tone = 'neutral') {
+    if (!actor) return;
+    if (actor.isRemote && this.match.isOnline) {
+      this.match.sendDirect(actor.id, { type: 'notice', text, tone });
+    } else if (actor === this.match.local) {
+      this.match.emit('notice', { text, tone });
+    }
+  }
+
+  requestHaul(actor, b) {
+    if (!this.canHaul(actor, b)) return false;
+    if (this.match.isClient) {
+      if (actor !== this.match.local) return false;
+      this.match.sendClient({ type: 'haul', buildingId: b.id });
+      return true;
+    }
+    return this.applyHaul(actor, b);
+  }
+
+  applyHaul(actor, b) {
+    if (!this.canHaul(actor, b)) return false;
+    const def = BUILDABLES[b.type];
+    const rec = {
+      ownerId: actor.id, ownerName: actor.name, team: b.team, type: b.type,
+      level: b.level, maxHp: b.maxHp, hp: b.hp, built: b.built, yaw: b.yaw,
+      x: b.x, y: b.y, z: b.z,
+    };
+    this.buildings.delete(b.id);
+    b.destroyed = true;
+    this.root.remove(b.model.root);
+    disposeGroup(b.model.root);
+    b.model = null;
+    if (b.sapMesh) { this.root.remove(b.sapMesh); disposeGroup(b.sapMesh); b.sapMesh = null; }
+    this.hauled.set(actor.id, rec);
+    const pos = new THREE.Vector3(rec.x, rec.y + 0.5, rec.z);
+    this.match.effects.ring(pos, TEAMS[rec.team].color, 1.1, 0.35);
+    this.match.sfx('pickup', { pos: actor === this.match.local ? null : pos, volume: 0.5, id: 'haul' });
+    this.notifyOwner(actor, `Постройка «${def.name}» снята: ЛКМ — поставить, ПКМ — разобрать`);
+    return true;
+  }
+
+  destroyHauledRecord(rec, { posOverride = null, emitFx = true } = {}) {
+    if (!rec) return;
+    const pos = posOverride || new THREE.Vector3(rec.x, rec.y + 0.55, rec.z);
+    this.match.effects.explosion(pos, 2.2, 0xffb45a);
+    this.match.sfx('explosion', { pos: this.match.local?.isLocal ? null : pos, volume: 0.55, id: `haul:${rec.ownerId}` });
+    if (this.match.isOnline && emitFx) {
+      this.match.emitFx({ type: 'explosion', x: pos.x, y: pos.y, z: pos.z, r: 2.2, color: 0xffb45a });
+    }
+  }
+
+  onOwnerDeath(actor) {
+    if (!actor) return;
+    const rec = this.hauled.get(actor.id);
+    if (!rec) return;
+    this.hauled.delete(actor.id);
+    // The toolbox is lost with its owner: drop it where the Engineer fell.
+    this.destroyHauledRecord(rec, { posOverride: new THREE.Vector3(actor.pos.x, actor.pos.y + 0.6, actor.pos.z), emitFx: true });
+  }
+
+  requestDemolishCarried(actor) {
+    if (!actor || !actor.alive || actor.cls !== 'engineer') return false;
+    if (this.match.isClient) {
+      if (actor !== this.match.local || !this.hauled.has(actor.id)) return false;
+      this.match.sendClient({ type: 'demolishCarried' });
+      return true;
+    }
+    return this.applyDemolishCarried(actor);
+  }
+
+  applyDemolishCarried(actor) {
+    if (!actor || !actor.alive || actor.cls !== 'engineer') return false;
+    const rec = this.hauled.get(actor.id);
+    if (!rec) return false;
+    this.hauled.delete(actor.id);
+    const fwd = 0.9;
+    const pos = new THREE.Vector3(
+      actor.pos.x - Math.sin(actor.yaw) * fwd,
+      actor.pos.y + 0.7,
+      actor.pos.z - Math.cos(actor.yaw) * fwd,
+    );
+    this.destroyHauledRecord(rec, { posOverride: pos });
+    this.notifyOwner(actor, `Постройка «${BUILDABLES[rec.type].name}» разобрана.`);
+    return true;
+  }
+
+  requestPlaceCarried(actor, x, y, z, yaw = 0) {
+    if (!actor || !actor.alive || actor.cls !== 'engineer') return false;
+    if (this.match.isClient) {
+      if (actor !== this.match.local || !this.hauled.has(actor.id)) return false;
+      this.match.sendClient({ type: 'placeCarried', x, y, z, yaw });
+      return true;
+    }
+    return this.applyPlaceCarried(actor, { x, y, z, yaw });
+  }
+
+  applyPlaceCarried(actor, msg) {
+    if (!actor || !actor.alive || actor.cls !== 'engineer' || !msg) return false;
+    const rec = this.hauled.get(actor.id);
+    if (!rec) return false;
+    const x = Number(msg.x), y = Number(msg.y), z = Number(msg.z);
+    const yaw = Number.isFinite(Number(msg.yaw)) ? Number(msg.yaw) : actor.yaw;
+    if (![x, y, z].every(Number.isFinite)) return false;
+    if (Math.hypot(x - actor.pos.x, z - actor.pos.z) > 10.0) return false;
+    if (!this.canPlace(actor, rec.type, x, z, y)) return false;
+    // Remove the record only after validation succeeded, then restore the
+    // building with its saved level/health/progress.
+    this.hauled.delete(actor.id);
+    const b = this.createBuildingFromHaul(actor, rec, x, y, z, yaw);
+    if (!b) {
+      this.hauled.set(actor.id, rec);
+      return false;
+    }
+    this.notifyOwner(actor, `Постройка «${BUILDABLES[rec.type].name}» установлена на новом месте.`);
+    return true;
+  }
+
+  createBuildingFromHaul(owner, rec, x, y, z, yaw = 0) {
+    const b = this.createBuilding(owner, rec.type, x, y, z, yaw);
+    if (!b) return null;
+    const def = BUILDABLES[rec.type];
+    b.level = Math.max(1, Math.min(3, Math.round(rec.level || 1)));
+    b.maxHp = def.hp[b.level - 1];
+    b.hp = Math.max(1, Math.min(b.maxHp, rec.hp || b.maxHp));
+    b.built = Math.max(0.001, Math.min(1, rec.built == null ? 1 : rec.built));
+    b.yaw = yaw;
+    b.turretYaw = 0;
+    b.targetId = null;
+    b.nextScan = 0; b.nextFire = 0; b.nextHeal = 0; b.nextRocket = 0; b.teleCooldown = 0;
+    b.model.setLevel(b.level);
+    b.model.root.position.set(x, y, z);
+    b.model.root.rotation.y = yaw;
+    this.updateModelForBuild(b);
+    return b;
   }
 
   applyDamage(b, amount, attackerInfo = null, opts = {}) {
@@ -262,6 +430,13 @@ export class BuildingSystem {
       if (!b || actor.cls !== 'spy' || !actor.alive || actor.team === b.team) return;
       if (Math.hypot(b.x - actor.pos.x, b.z - actor.pos.z) > 4.6) return;
       this.applySap(actor, b);
+    } else if (msg.type === 'haul') {
+      const b = this.buildings.get(msg.buildingId);
+      if (!this.applyHaul(actor, b)) this.notifyOwner(actor, 'Не удалось перенести постройку.', 'warn');
+    } else if (msg.type === 'demolishCarried') {
+      if (!this.applyDemolishCarried(actor)) this.notifyOwner(actor, 'Нечего разбирать.', 'warn');
+    } else if (msg.type === 'placeCarried') {
+      if (!this.applyPlaceCarried(actor, msg)) this.notifyOwner(actor, 'Здесь нельзя поставить постройку.', 'warn');
     }
   }
 
@@ -435,7 +610,7 @@ export class BuildingSystem {
       const dx = a.pos.x - b.x, dz = a.pos.z - b.z;
       if (dx * dx + dz * dz > def.range * def.range || Math.abs(a.pos.y - b.y) > 3.5) continue;
       this.match.routeSupply(a, heal, ammo, metal);
-      if (Math.random() < 0.4) this.match.effects.healBeamPulse(new THREE.Vector3(a.pos.x, a.pos.y + a.height * 0.6, a.pos.z), 0x9ad4ff);
+      if (a !== this.match.local && Math.random() < 0.4) this.match.effects.healBeamPulse(new THREE.Vector3(a.pos.x, a.pos.y + a.height * 0.6, a.pos.z), 0x9ad4ff);
     }
   }
 
@@ -483,6 +658,32 @@ export class BuildingSystem {
       });
     }
     return arr;
+  }
+
+  serializeHauled() {
+    const arr = [];
+    for (const h of this.hauled.values()) {
+      arr.push({
+        ownerId: h.ownerId, type: h.type, team: h.team, level: h.level,
+        hp: Math.round(h.hp), maxHp: h.maxHp, built: Math.round(h.built * 100) / 100,
+      });
+    }
+    return arr;
+  }
+
+  // Clients mirror which humans are currently carrying a building so the HUD
+  // and placement ghost work the same way as on the host.
+  applyWorldHauled(arr) {
+    if (!this.match.isClient) return;
+    const next = new Map();
+    for (const h of arr || []) {
+      if (!h || !h.ownerId || !BUILDABLES[h.type]) continue;
+      next.set(h.ownerId, {
+        ownerId: h.ownerId, type: h.type, team: h.team || '', level: h.level || 1,
+        hp: h.hp ?? 1, maxHp: h.maxHp ?? 1, built: h.built ?? 1, yaw: 0,
+      });
+    }
+    this.hauled = next;
   }
 
   applyWorld(arr) {
@@ -543,6 +744,7 @@ export class BuildingSystem {
       if (b.sapMesh) { this.root.remove(b.sapMesh); disposeGroup(b.sapMesh); }
     }
     this.buildings.clear();
+    this.hauled.clear();
     this.match.group.remove(this.root);
     this.root.clear();
   }

@@ -103,6 +103,7 @@ export class Match {
 
     this.listeners = {};
     this.effects = new Effects(this.scene);
+    this.effects.camera = this.camera;
     this.time = 0;
     this.phase = 'playing';
     this.winner = null;
@@ -236,18 +237,64 @@ export class Match {
   // Spawning and roster management
   // ---------------------------------------------------------------------------
 
-  pickSpawn(team) {
+  pickSpawn(team, { forLocal = false } = {}) {
     const points = this.level.spawnPoints[team];
     if (!points?.length) return { x: 0, y: 0, z: team === 'red' ? 52 : -52, yaw: team === 'red' ? 0 : Math.PI };
-    const candidates = points.filter((p) => {
+    // Score free spawn points by clearance so freshly spawned players and bots
+    // do not stack into a single column at the doorway (which used to put a
+    // teammate's back right in front of the local camera).
+    const scored = points.map((p) => {
+      let clear = 99;
+      let ahead = 99;
+      // How much open space is directly in front of this point (for the local
+      // player's first view, teammate backs at the crosshair are unpleasant).
+      const fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw);
+      const blockedAhead = (ax, az) => {
+        const dx = ax - p.x, dz = az - p.z;
+        const proj = dx * fx + dz * fz;
+        const lat = Math.abs(dx * fz - dz * fx);
+        // Wide enough to count the slot straight ahead in the same side
+        // column from the second row (lateral ≈1.9 m because the side columns
+        // face the central doorway diagonally), so those rows are not treated
+        // as "clear in front" while the front-row slot is still empty.
+        return proj > 0.35 && proj < 7.5 && lat < 2.2;
+      };
       for (const a of this.actorList) {
         if (!a.alive) continue;
-        if (Math.hypot(a.pos.x - p.x, a.pos.z - p.z) < 1.3) return false;
+        const d = Math.hypot(a.pos.x - p.x, a.pos.z - p.z);
+        clear = Math.min(clear, d);
+        if (forLocal && blockedAhead(a.pos.x, a.pos.z)) ahead = Math.min(ahead, d);
       }
-      return true;
+      // Also avoid choosing a point that has another spawn slot directly in
+      // front: bots filling that slot would walk into the local player's view.
+      if (forLocal) {
+        for (const q of points) {
+          if (q === p) continue;
+          if (blockedAhead(q.x, q.z)) {
+            ahead = Math.min(ahead, Math.hypot(q.x - p.x, q.z - p.z));
+          }
+        }
+      }
+      return { p, clear, ahead };
     });
-    const pool = candidates.length ? candidates : points;
-    return pool[Math.floor(Math.random() * pool.length)];
+    if (forLocal) {
+      // Prefer a point with clear space in front; among equally clear front-row
+      // points stay off the centre column so bots cannot queue up behind the
+      // crosshair on their way through the single doorway.
+      // Never pick a slot already occupied by a bot/player (clear >= 1.3).
+      const free = scored.filter((s) => s.clear >= 1.3);
+      const pool = free.length ? free : scored;
+      const bestAhead = Math.max(...pool.map((s) => s.ahead));
+      const open = pool.filter((s) => s.ahead >= bestAhead - 0.01);
+      const sideBest = Math.max(...open.map((s) => Math.abs(s.p.x)));
+      const top = open.filter((s) => Math.abs(Math.abs(s.p.x) - sideBest) < 0.01);
+      return top[Math.floor(Math.random() * top.length)].p;
+    }
+    const free = scored.filter((s) => s.clear >= 1.3);
+    const pool = free.length ? free : scored;
+    const best = Math.max(...pool.map((s) => s.clear));
+    const top = pool.filter((s) => s.clear >= best - 0.9);
+    return top[Math.floor(Math.random() * top.length)].p;
   }
 
   spawnLocal(cls, { initial = false } = {}) {
@@ -262,7 +309,7 @@ export class Match {
       actor.character.setWeapon(CLASSES[cls].weapons[0]);
     }
     actor.pendingClass = cls;
-    const sp = this.pickSpawn(actor.team);
+    const sp = this.pickSpawn(actor.team, { forLocal: true });
     actor.pos.set(sp.x, sp.y + 0.02, sp.z);
     actor.vel.set(0, 0, 0);
     actor.yaw = sp.yaw;
@@ -877,6 +924,15 @@ export class Match {
       if (this.input.consume('altFire') || this.input.consume('fire')) {
         this.spyMenuOpen = false; actor.spyMenuOpen = false;
       }
+    } else if (actor.cls === 'engineer' && this.buildingSystem?.getHauled(actor.id)) {
+      // Carrying a building: LMB deploys it at the ghost, RMB scraps it.
+      // Weapons, reload and the build menu are unavailable until it is placed.
+      if (this.input.consume('fire')) this.confirmBuildPlacement();
+      if (this.input.consume('altFire')) this.buildingSystem.requestDemolishCarried(actor);
+      for (let n = 1; n <= 3; n++) this.input.consume(`num${n}`);
+      this.input.consume('reload');
+      this.input.consume('wheelUp');
+      this.input.consume('wheelDown');
     } else {
       // weapon selection
       for (let n = 1; n <= 3; n++) {
@@ -918,6 +974,7 @@ export class Match {
     if (actor.cls === 'heavy') speed *= 1 - clamp(actor.spin, 0, 1) * 0.36;
     if (actor.zoom) speed *= actor.currentWeapon.scopedSpeed || 0.55;
     if (actor.cls === 'spy' && actor.cloak) speed *= 0.9;
+    if (actor.cls === 'engineer' && this.buildingSystem?.getHauled(actor.id)) speed *= 0.9;
     if (actor.hp < actor.maxHp * 0.35) speed *= 0.96;
     return speed;
   }
@@ -1338,7 +1395,8 @@ export class Match {
   updateLocalWeapon(dt) {
     const actor = this.local;
     if (!actor.alive) return;
-    const firing = this.input.isDown('fire') && !this.buildMenuOpen && !this.spyMenuOpen;
+    const hauling = actor.cls === 'engineer' && !!this.buildingSystem?.getHauled(actor.id);
+    const firing = this.input.isDown('fire') && !this.buildMenuOpen && !this.spyMenuOpen && !hauling;
     this.simulateWeapon(actor, dt, { firing });
   }
 
@@ -1359,9 +1417,16 @@ export class Match {
 
   updateMeta(dt) {
     // Drop stale client proxies if a browser disappears without saying goodbye.
-    if (this.authority && this.isOnline) {
+    // While the relay itself is down nobody's state can arrive, so do not
+    // mistake a relay outage for every guest leaving at once: keep their
+    // proxies (and skip the "left the game" notice) until the link is back.
+    const relayDown = this.isOnline && this.isHost && this.net && !this.net.connected;
+    if (this.authority && this.isOnline && !relayDown) {
       for (const a of [...this.actorList]) {
         if (a.isRemote && a.lastNetAt && this.time - a.lastNetAt > 6.5) {
+          if (!a.isBot) {
+            this.emit('notice', { text: `Игрок ${a.name} покинул игру.`, tone: 'neutral' });
+          }
           this.removeActor(a);
           this.botSyncTimer = 0;
         }
@@ -1486,6 +1551,10 @@ export class Match {
     const actor = this.local;
     if (!actor.alive || this.phase !== 'playing') return;
     if (actor.cls === 'engineer') {
+      if (this.buildingSystem?.getHauled(actor.id)) {
+        this.emit('notice', { text: 'Сначала поставьте или разберите постройку.', tone: 'warn' });
+        return;
+      }
       this.toggleBuildMenu();
     } else if (actor.cls === 'spy') {
       this.spyMenuOpen = !this.spyMenuOpen;
@@ -1500,6 +1569,10 @@ export class Match {
     const actor = this.local;
     if (!actor.alive || actor.cls !== 'engineer') return;
     const next = force === null ? !this.buildMenuOpen : force;
+    if (next && this.buildingSystem?.getHauled(actor.id)) {
+      this.emit('notice', { text: 'Сначала поставьте или разберите постройку.', tone: 'warn' });
+      return;
+    }
     this.buildMenuOpen = next;
     actor.buildMenuOpen = next;
     if (next) {
@@ -1770,7 +1843,29 @@ export class Match {
   }
 
   localAltPressed() {
-    this.alternateFire(this.local);
+    const actor = this.local;
+    if (actor && actor.alive && actor.cls === 'engineer' && this.buildingSystem) {
+      if (this.buildingSystem.getHauled(actor.id)) {
+        this.buildingSystem.requestDemolishCarried(actor);
+        return;
+      }
+      // Aim at an own building within arm's reach: RMB packs it up for moving.
+      const b = this.buildingSystem.findBuildingInFront(actor, 2.8, 0.12);
+      if (b) {
+        if (b.team !== actor.team || b.ownerId !== actor.id) {
+          this.emit('notice', { text: 'Это чужая постройка.', tone: 'warn' });
+          return;
+        }
+        if (b.sapped) {
+          this.emit('notice', { text: 'Постройку глушит сапёр — сначала снимите его.', tone: 'warn' });
+          return;
+        }
+        if (this.buildingSystem.requestHaul(actor, b)) return;
+        this.emit('notice', { text: 'Не удалось снять постройку.', tone: 'warn' });
+        return;
+      }
+    }
+    this.alternateFire(actor);
   }
 
   toggleCloak(actor) {
@@ -1817,7 +1912,10 @@ export class Match {
     if (actor.isLocal) {
       this.sfx('medigun', { volume: 0.14, id: 'heal' });
     }
-    if (Math.random() < dt * 7) {
+    // Heal sparkles are world-space effects for onlookers. For the healed local
+    // player a sparkle spawns right in front of the camera and reads as a huge
+    // floating octahedron, so only the beam is shown to them.
+    if (target !== this.local && Math.random() < dt * 7) {
       this.effects.healBeamPulse(new THREE.Vector3(target.pos.x, target.pos.y + target.height * 0.65, target.pos.z), TEAMS[actor.team].color);
     }
   }
@@ -2006,14 +2104,15 @@ export class Match {
 
   updateGhost() {
     const actor = this.local;
-    const show = this.buildMenuOpen && actor.alive && actor.cls === 'engineer' && this.phase === 'playing';
+    const hauled = actor.cls === 'engineer' ? this.buildingSystem?.getHauled(actor.id) : null;
+    const show = (this.buildMenuOpen || !!hauled) && actor.alive && actor.cls === 'engineer' && this.phase === 'playing';
     if (!show) {
       if (this.ghost) this.ghost.visible = false;
       this.ghostValidity = false;
       return;
     }
     this.ensureGhost();
-    const type = BUILD_MENU[clamp(this.buildSelection, 0, BUILD_MENU.length - 1)];
+    const type = hauled ? hauled.type : BUILD_MENU[clamp(this.buildSelection, 0, BUILD_MENU.length - 1)];
     this.ghostType = type;
     const target = this.getBuildPlacement();
     for (const [key, group] of Object.entries(this.ghost.userData.parts)) group.visible = key === type;
@@ -2022,7 +2121,7 @@ export class Match {
       this.ghostValidity = false;
       return;
     }
-    const ok = this.buildingSystem.canPlace(actor, type, target.x, target.z) && actor.metal >= BUILDABLES[type].cost;
+    const ok = this.buildingSystem.canPlace(actor, type, target.x, target.z) && (!!hauled || actor.metal >= BUILDABLES[type].cost);
     this.ghostValidity = ok;
     this.ghost.visible = true;
     this.ghost.position.set(target.x, target.y + 0.02, target.z);
@@ -2034,12 +2133,22 @@ export class Match {
   confirmBuildPlacement() {
     const actor = this.local;
     if (!actor.alive || actor.cls !== 'engineer') return;
-    const type = BUILD_MENU[clamp(this.buildSelection, 0, BUILD_MENU.length - 1)];
+    const hauled = this.buildingSystem?.getHauled(actor.id) || null;
+    const type = hauled ? hauled.type : BUILD_MENU[clamp(this.buildSelection, 0, BUILD_MENU.length - 1)];
     const target = this.getBuildPlacement();
     if (!target) { this.sfx('click', { volume: 0.3, id: 'buildfail' }); return; }
     if (!this.buildingSystem.canPlace(actor, type, target.x, target.z)) {
       this.emit('notice', { text: 'Здесь нельзя построить', tone: 'warn' });
       this.sfx('click', { volume: 0.3, id: 'buildfail' });
+      return;
+    }
+    if (hauled) {
+      // Relocating an existing building is free: it keeps its level, health and
+      // construction progress and does not cost metal again.
+      if (this.time < (actor.nextBuildAt || 0)) return;
+      actor.nextBuildAt = this.time + 0.35;
+      const ok = this.buildingSystem.requestPlaceCarried(actor, target.x, target.y, target.z, actor.yaw);
+      if (ok) this.vmRecoil = Math.min(1, this.vmRecoil + 0.3);
       return;
     }
     const cost = BUILDABLES[type].cost;
@@ -2865,6 +2974,8 @@ export class Match {
       this.buildMenuOpen = false;
       this.spyMenuOpen = false;
     }
+    // A building carried in the Engineer's hands is lost with its owner.
+    if (this.authority) this.buildingSystem?.onOwnerDeath?.(target);
     if (target.isBot) {
       target.respawnAt = this.time + MATCH.botRespawnTime;
       target.bot?.onDeath?.();
@@ -2930,6 +3041,7 @@ export class Match {
         victim.hp = 0;
         victim.character.root.visible = false;
         victim.zoom = false; victim.spin = 0; victim.healTargetId = null;
+        this.buildingSystem?.onOwnerDeath?.(victim);
       }
     } else if (this.isClient) {
       // Local victims do not receive their own broadcast (filtered by client id),
@@ -3515,6 +3627,7 @@ export class Match {
       carrying, ownFlag: team, enemyFlag: enemy,
       buildMenuOpen: this.buildMenuOpen, buildSelection: this.buildSelection,
       spyMenuOpen: this.spyMenuOpen,
+      hauled: a.cls === 'engineer' ? (this.buildingSystem?.getHauled(a.id) || null) : null,
       ghost: this.ghost && this.ghost.visible ? {
         type: this.ghostType, valid: this.ghostValidity,
         x: this.ghost.position.x, y: this.ghost.position.y, z: this.ghost.position.z,
@@ -3618,6 +3731,7 @@ export class Match {
       bots: this.bots.filter((b) => b.alive || b.respawnAt).map((b) => this.snapshotActor(b)),
       humans,
       buildings: this.buildingSystem ? this.buildingSystem.serializeWorld() : [],
+      hauled: this.buildingSystem ? this.buildingSystem.serializeHauled() : [],
     };
     this.net.sendWorld(world);
   }
@@ -3706,7 +3820,8 @@ export class Match {
       else { target.afterburnTime = 0; target.afterburnDps = 0; target.afterburnOwner = null; }
       return;
     }
-    if (msg.type === 'build' || msg.type === 'wrench' || msg.type === 'sap') {
+    if (msg.type === 'build' || msg.type === 'wrench' || msg.type === 'sap'
+      || msg.type === 'haul' || msg.type === 'demolishCarried' || msg.type === 'placeCarried') {
       this.buildingSystem?.handleClientMessage(msg, fromActor);
       return;
     }
@@ -3835,6 +3950,7 @@ export class Match {
       }
     }
     this.buildingSystem?.applyWorld(world.buildings || []);
+    this.buildingSystem?.applyWorldHauled(world.hauled || []);
 
     if (this.phase === 'ended' && !this.roundEndEmitted) {
       this.roundEndEmitted = true;
@@ -3875,6 +3991,10 @@ export class Match {
       }
       case 'capture': {
         local.stats.captures = (local.stats.captures || 0) + 1;
+        break;
+      }
+      case 'notice': {
+        this.emit('notice', { text: msg.text || '', tone: msg.tone || 'neutral' });
         break;
       }
       case 'chat': {

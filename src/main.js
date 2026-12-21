@@ -100,6 +100,14 @@ class App {
     this.paused = false;
     this.controlPaused = false;
     this.netError = false;
+    // Online link tracking (see onNetStatus / onNetLost / onNetWorld below).
+    // `netLoss` describes the outage that froze the match; only a loss marked
+    // recoverable (a transient relay/host hiccup, never "host ended the room")
+    // is cleared automatically once fresh world snapshots arrive again.
+    this.netLoss = null;
+    this.netLinkUp = true;
+    this.netOutageNotified = false;
+    this._netUnsub = [];
     this.hadLock = false;
     this.expectUnlock = false;
     this.connecting = false;
@@ -175,7 +183,7 @@ class App {
         this.renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
         this.renderer.setSize(window.innerWidth, window.innerHeight, false);
         this.renderer.shadowMap.enabled = true;
-        this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        this.renderer.shadowMap.type = THREE.PCFShadowMap;
         this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
         this.renderer.toneMappingExposure = 1.04;
         this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -301,6 +309,7 @@ class App {
     this.ensureLevel(config.gameMode);
     this.audio.init();
     this.audio.setVolume(this.settings.volume);
+    this._detachNetObservers();
     this.network = network || null;
     this.isOnline = mode === 'online' && !!network;
     this.roomCode = roomCode || '';
@@ -317,6 +326,9 @@ class App {
     this.paused = false;
     this.controlPaused = false;
     this.netError = false;
+    this.netLoss = null;
+    this.netLinkUp = true;
+    this.netOutageNotified = false;
     this.hadLock = false;
     this.expectUnlock = false;
     this.roundEndShown = false;
@@ -337,6 +349,11 @@ class App {
       // The browser cannot be forced into pointer lock after an async network
       // handshake, so give the fresh spawn a short grace period for the click.
       m.local.safeUntil = m.time + 7;
+      // Extra observers (net.js 'status' / 'world' events) on top of the match's
+      // own netLost handler: they let the app shell notify the host about relay
+      // hiccups and let a guest leave the frozen "connection lost" state as
+      // soon as fresh world snapshots flow again.
+      this._attachNetObservers(network, m);
     }
 
     this.ui.showLanding(false);
@@ -369,6 +386,7 @@ class App {
 
   disposeMatch() {
     this.clearRoundEnd();
+    this._detachNetObservers();
     this.closeChat();
     this.cancelRadial();
     this.ui.showChat(false);
@@ -385,6 +403,9 @@ class App {
     this.isOnline = false;
     this.roomCode = '';
     this.netError = false;
+    this.netLoss = null;
+    this.netLinkUp = true;
+    this.netOutageNotified = false;
     this.paused = false;
     this.controlPaused = false;
     this.input.releaseAll();
@@ -518,8 +539,14 @@ class App {
       this.ui.toast('Чат доступен только в сетевой игре.', 'neutral');
       return;
     }
-    if (this.state !== 'playing' || !this.match || this.match.phase !== 'playing' || !this.match.local.alive) return;
-    if (this.paused || this.controlPaused) return;
+    if (this.state !== 'playing' || !this.match || this.match.phase !== 'playing') return;
+    if (this.netError || this.paused || this.controlPaused) return;
+    if (!this.match.local.alive) {
+      // Dead players keep their respawn timer and class picker, but cannot chat.
+      // Say so instead of silently swallowing Enter.
+      this.ui.toast('Чат недоступен, пока вы возрождаетесь.', 'neutral');
+      return;
+    }
     this.cancelRadial();
     this.chatOpen = true;
     this.chatChannel = 'team';
@@ -732,10 +759,34 @@ class App {
   }
 
   onNetLost(e) {
-    if (!this.match) return;
+    if (!this.match || this.state !== 'playing') return;
     // A finished match stays on its results screen even if the host closes the room.
     if (this.match.phase === 'ended' || this.roundEndTimer || this.roundEndShown) return;
+    const reason = e?.reason || 'Соединение потеряно.';
+    // "Хост закрыл комнату" (host-ended) is final: there is nothing to reconnect
+    // to. Everything else — the relay closing/going offline, or the host going
+    // silent (watchdog) — is treated as a transient outage that may heal itself
+    // once fresh world snapshots arrive again.
+    const final = this.network?.hostEnded === true || /Хост закрыл комнату/i.test(reason);
+    const recoverable = !final && e?.recoverable !== false;
+    const displayReason = final ? 'Хост закрыл комнату.' : reason;
+    const alreadyFrozen = this.netError;
+    const prevLoss = this.netLoss;
     this.netError = true;
+    if (alreadyFrozen) {
+      // Already frozen on the overlay: never stack toasts or repeat the unlock.
+      // A final cause ("Хост закрыл комнату.") is sticky: a late watchdog/close
+      // reason (e.g. a failed mqtt reconnect attempt after the end frame had
+      // already arrived) must not downgrade the message to a generic one.
+      if (prevLoss && !prevLoss.recoverable) {
+        this.netLoss = { ...prevLoss, at: performance.now() };
+        return;
+      }
+      this.netLoss = { reason: displayReason, recoverable, at: performance.now() };
+      if (!recoverable) this.ui.showNetError(true, displayReason);
+      return;
+    }
+    this.netLoss = { reason: displayReason, recoverable, at: performance.now() };
     this.closeChat();
     this.cancelRadial();
     this.input.releaseAll();
@@ -743,7 +794,10 @@ class App {
     this.ui.showScoreboard(false);
     this.ui.showPause(false);
     this.ui.hideDeath();
-    this.ui.showNetError(true, e?.reason || 'Соединение потеряно.');
+    // The pause overlay was just hidden; don't leave the app logically paused.
+    this.paused = false;
+    this.controlPaused = false;
+    this.ui.showNetError(true, displayReason);
     if (document.pointerLockElement === this.canvas) {
       this.expectUnlock = true;
       try { document.exitPointerLock(); } catch { /* ignore */ }
@@ -752,8 +806,114 @@ class App {
   }
 
   // ---------------------------------------------------------------------------
+  // Online link state: relay loss, reconnect and automatic recovery.
+  // net.js emits 'status' and 'world' events in addition to the callbacks that
+  // match.js installs (onStatus/onWorld); these observers belong to the shell.
+  // ---------------------------------------------------------------------------
+
+  _attachNetObservers(net, match) {
+    this._detachNetObservers();
+    if (!net || typeof net.on !== 'function') return;
+    this._netUnsub = [
+      net.on('status', (status) => this.onNetStatus(net, match, status)),
+      net.on('world', (world) => this.onNetWorld(net, match, world)),
+    ];
+  }
+
+  _detachNetObservers() {
+    const offs = this._netUnsub || [];
+    this._netUnsub = [];
+    for (const off of offs) {
+      try { off(); } catch { /* ignore */ }
+    }
+  }
+
+  _netLossNotifiable(match) {
+    // Only notify while a live match is actually being played (not on the
+    // results screen, in the menu, or after the match was disposed).
+    return !!match && this.match === match && this.state === 'playing'
+      && match.phase === 'playing' && !match.disposed
+      && !this.roundEndTimer && !this.roundEndShown;
+  }
+
+  onNetStatus(net, match, status) {
+    if (!net || !match || this.network !== net || this.match !== match) return;
+    if (status === 'host-ended') {
+      // The room is closed for good. If a transient outage was already showing,
+      // turn the overlay into the final message; never auto-recover from this.
+      if (this.netError) {
+        this.netLoss = { reason: 'Хост закрыл комнату.', recoverable: false, at: performance.now() };
+        this.ui.showNetError(true, 'Хост закрыл комнату.');
+      }
+      this.netLinkUp = false;
+      return;
+    }
+    if (status === 'reconnecting' || status === 'disconnected' || status === 'closed') {
+      // One outage = one notification. mqtt.js fires close/offline/reconnect
+      // repeatedly while retrying; only the first transition counts.
+      if (!this.netLinkUp) return;
+      this.netLinkUp = false;
+      // The host keeps simulating locally; it only needs to know that the relay
+      // is gone and that world snapshots are not reaching guests.
+      if (match.isHost && !this.netOutageNotified && this._netLossNotifiable(match)) {
+        this.netOutageNotified = true;
+        this.ui.toast('Связь с relay потеряна. Переподключаемся…', 'warn');
+      }
+      return;
+    }
+    if (status === 'connected') {
+      const wasDown = !this.netLinkUp;
+      this.netLinkUp = true;
+      if (!wasDown) return;
+      if (match.isHost) {
+        // Back on the relay: push a fresh snapshot immediately instead of
+        // waiting for the 12 Hz timer / the next simulation tick.
+        if (!match.disposed) {
+          try { match.sendWorldNow?.(); } catch (err) { console.warn(err); }
+        }
+        if (this.netOutageNotified) {
+          this.netOutageNotified = false;
+          if (this._netLossNotifiable(match)) this.ui.toast('Связь восстановлена.', 'neutral');
+        }
+      }
+      // Guest: a relay reconnect alone is not enough (the host may still be
+      // offline or the room may be closed); see onNetWorld.
+    }
+  }
+
+  onNetWorld(net, match, world) {
+    if (!net || !match || this.network !== net || this.match !== match) return;
+    if (!world || world.type !== 'world') return;
+    if (!this.netError) return;
+    // Only a transient loss may heal itself. "Хост закрыл комнату" / host-ended
+    // stays final even if a late snapshot was already in flight.
+    if (net.hostEnded || !this.netLoss || !this.netLoss.recoverable) return;
+    this._recoverFromNetLoss(match);
+  }
+
+  _recoverFromNetLoss(match) {
+    this.netError = false;
+    this.netLoss = null;
+    this.netLinkUp = true;
+    this.netOutageNotified = false;
+    this.ui.showNetError(false);
+    this.ui.toast('Связь восстановлена.', 'neutral');
+    // The overlay released pointer lock; ask for it back. Without a user gesture
+    // the browser may refuse, in which case the usual click-to-resume overlay
+    // appears (onPointerLockFailure) rather than leaving the mouse dead.
+    if (!DEBUG_NO_LOCK && this.state === 'playing' && match && match.phase === 'playing'
+        && match.local?.alive && document.pointerLockElement !== this.canvas) {
+      this.requestPointerLock();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Online rooms
   // ---------------------------------------------------------------------------
+
+  _relayNames(sep = ', ') {
+    return (Network.relays || []).map((r) => r.name || r.key).join(sep);
+  }
 
   openOnlineModal() {
     try { this.audio.init(); } catch { /* ignore */ }
@@ -762,7 +922,7 @@ class App {
       ? 'Код из ссылки уже подставлен. Введите ник в главном меню и нажмите «Войти».'
       : this.customRelay
         ? `Свой relay: ${this.customRelay} (ключ комнаты L).`
-        : 'Публичный MQTT-relay (EMQX / HiveMQ / Mosquitto / Eclipse) · без регистрации · до 18 игроков';
+        : `Публичный MQTT-relay (${this._relayNames(' / ')}) · без регистрации · до 18 игроков`;
     const code = normalizeRoomCode(this.els.onlineCode.value);
     if (code) this.els.onlineCode.value = code;
     this.startLobbyListener();
@@ -822,7 +982,7 @@ class App {
     this.setOnlineBusy(true);
     this.ui.closeModal('online');
     this.stopLobbyListener();
-    this.ui.showLoading(true, 'Создаём комнату…', 'Проверяем публичные MQTT-relay: EMQX, HiveMQ, Mosquitto, Eclipse.');
+    this.ui.showLoading(true, 'Создаём комнату…', `Проверяем публичные MQTT-relay: ${this._relayNames(', ')}.`);
     let net = null;
     try {
       net = new Network({ mode: 'host', name: config.name, cls: config.cls, team: config.team, gameMode: config.gameMode });
@@ -1137,6 +1297,16 @@ class App {
           e.preventDefault();
           this.ui.showScoreboard(true);
         }
+        return;
+      }
+      // A dead player fails isInputActive(), so Enter would be swallowed before
+      // openChat() is ever reached. In an online match route it there anyway:
+      // openChat() explains that chat is unavailable while respawning.
+      if ((e.code === 'Enter' || e.code === 'NumpadEnter') && !e.repeat && this.isOnline
+          && this.state === 'playing' && this.match && this.match.phase === 'playing'
+          && !this.match.local.alive && !this.paused && !this.controlPaused && !this.netError) {
+        e.preventDefault();
+        this.openChat();
         return;
       }
       if (!this.isInputActive()) return;

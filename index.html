@@ -92,10 +92,15 @@
             <span><kbd>ПКМ</kbd> способность</span>
             <span><kbd>B</kbd> постройки / маскировка</span>
             <span><kbd>R</kbd> перезарядка</span>
-            <span><kbd>Enter</kbd> чат</span><span><kbd>V</kbd> быстрые фразы</span><span><kbd>Z</kbd> приказ ботам</span>
+            <span class="net-only" title="Только в сетевой игре"><kbd>Enter</kbd> чат<small class="net-tag">в сети</small></span>
+            <span class="net-only" title="Только в сетевой игре"><kbd>V</kbd> быстрые фразы<small class="net-tag">в сети</small></span>
+            <span><kbd>Z</kbd> приказ ботам</span>
           </div>
-          <button id="open-settings-landing" class="text-btn" type="button">Настройки управления</button>
-          <button id="open-history-landing" class="text-btn" type="button">История матчей</button>
+          <div class="landing-links">
+            <button id="open-settings-landing" class="text-btn" type="button">Настройки управления</button>
+            <span class="landing-links__sep" aria-hidden="true">·</span>
+            <button id="open-history-landing" class="text-btn" type="button">История матчей</button>
+          </div>
           <p class="touch-note">Играйте на компьютере: нужны клавиатура и мышь.</p>
         </section>
 
@@ -136,6 +141,7 @@
         <p class="eyebrow"><span>RELAY</span> СЕТЕВАЯ ИГРА</p>
         <h2 id="online-title">Комната без своего сервера</h2>
         <p class="modal__lede">Хост открывает комнату, остальные подключаются по короткому коду. Соединение идёт через публичный relay, поэтому для игры нужен интернет. Ник и класс берутся из главного меню.</p>
+        <p class="online-chat-note"><span>В СЕТЕВОМ БОЮ</span> <kbd>Enter</kbd> — чат, <kbd>V</kbd> — быстрые фразы, <kbd>Z</kbd> — приказ ботам.</p>
         <div class="online-actions">
           <div class="online-card">
             <h3>Создать комнату</h3>
@@ -160,7 +166,7 @@
             <p class="lobby-empty">Подключаемся к relay и ищем открытые комнаты…</p>
           </div>
         </section>
-        <p class="online-note" id="online-note">Публичный MQTT-relay (EMQX / HiveMQ / Mosquitto / Eclipse) · без регистрации · до 18 игроков</p>
+        <p class="online-note" id="online-note">Публичный MQTT-relay (ConnectMQ / EMQX / HiveMQ / Mosquitto / Eclipse) · без регистрации · до 18 игроков</p>
       </div>
     </div>
 
@@ -338,7 +344,7 @@
           <button id="leave-btn" class="btn btn--danger btn--sm" type="button">ВЫЙТИ В МЕНЮ</button>
         </div>
         <div class="pause-panel__help">
-          <span><kbd>WASD</kbd> движение</span><span><kbd>Space</kbd> прыжок</span><span><kbd>C</kbd> присесть</span><span><kbd>B</kbd> постройки / маскировка</span><span><kbd>Enter</kbd> чат</span><span><kbd>V</kbd> быстрые фразы</span><span><kbd>Z</kbd> приказ ботам</span>
+          <span><kbd>WASD</kbd> движение</span><span><kbd>Space</kbd> прыжок</span><span><kbd>C</kbd> присесть</span><span><kbd>B</kbd> постройки / маскировка</span><span class="net-only" title="Только в сетевой игре"><kbd>Enter</kbd> чат<small class="net-tag">в сети</small></span><span class="net-only" title="Только в сетевой игре"><kbd>V</kbd> быстрые фразы<small class="net-tag">в сети</small></span><span><kbd>Z</kbd> приказ ботам</span>
         </div>
       </div>
     </section>

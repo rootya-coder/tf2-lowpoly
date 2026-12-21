@@ -93,31 +93,51 @@ export class Effects {
   }
 
   explosion(pos, radius = 3, color = 0xffb04e) {
+    // World-space puffs look good from a distance, but an explosion right in
+    // front of the local camera used to fill the screen with huge translucent
+    // polygons and a white flash. Damp size/opacity/count as the camera gets
+    // close and keep smoke/debris from spawning on top of the lens.
+    const camPos = this.camera?.position || null;
+    const camDist = camPos ? camPos.distanceTo(pos) : Infinity;
+    const prox = camPos ? Math.max(0, Math.min(1, (5.0 - camDist) / 5.0)) : 0;
+    const visual = 1 - 0.68 * prox;
+    const keepAway = (p, minDist) => {
+      if (!camPos) return;
+      const dx = p.x - camPos.x, dy = p.y - camPos.y, dz = p.z - camPos.z;
+      const d = Math.hypot(dx, dy, dz);
+      if (d >= minDist) return;
+      if (d < 1e-4) { p.set(camPos.x, camPos.y + minDist * 0.15, camPos.z - minDist); return; }
+      const k = minDist / d;
+      p.set(camPos.x + dx * k, camPos.y + dy * k, camPos.z + dz * k);
+    };
     // Core flash
-    const flash = this.acquire(UNIT_OCTA, fxMat(0xffd38a, 0.85, true));
+    const flash = this.acquire(UNIT_OCTA, fxMat(0xffd38a, 0.85 * (1 - 0.55 * prox), true));
     flash.position.copy(pos);
-    flash.scale.setScalar(radius * 0.28);
-    this.add(flash, 0.22, { scaleTo: radius * 0.8, kind: 'explosionCore', fade: false });
+    flash.scale.setScalar(radius * 0.28 * visual);
+    this.add(flash, 0.22, { scaleTo: radius * 0.8 * visual, kind: 'explosionCore', fade: false });
     // Low-poly debris chunks
-    const chunks = 16;
+    const chunks = Math.max(6, Math.round(16 * (1 - 0.5 * prox)));
     for (let i = 0; i < chunks; i++) {
       if (this.items.length > 460) break;
-      const mesh = this.acquire(UNIT_TETRA, fxMat(i % 3 === 0 ? 0x4f493e : color, 0.78, false));
+      const mesh = this.acquire(UNIT_TETRA, fxMat(i % 3 === 0 ? 0x4f493e : color, 0.78 * (1 - 0.35 * prox), false));
       mesh.position.copy(pos).add(new THREE.Vector3((Math.random() - 0.5) * radius * 0.4, Math.random() * 0.3, (Math.random() - 0.5) * radius * 0.4));
-      mesh.scale.setScalar(0.09 + Math.random() * 0.16);
+      if (prox > 0) keepAway(mesh.position, 0.9);
+      mesh.scale.setScalar((0.09 + Math.random() * 0.16) * (1 - 0.4 * prox));
       const a = Math.random() * Math.PI * 2;
-      const sp = radius * (0.6 + Math.random() * 1.2);
+      const sp = radius * (0.6 + Math.random() * 1.2) * (1 - 0.45 * prox);
       this.add(mesh, 0.5 + Math.random() * 0.45, {
         vel: new THREE.Vector3(Math.cos(a) * sp, 2 + Math.random() * sp * 0.6, Math.sin(a) * sp),
         grav: 14, fade: true, kind: 'debris',
       });
     }
     // Smoke puffs
-    for (let i = 0; i < 5; i++) {
+    const puffs = Math.max(2, Math.round(5 * (1 - 0.6 * prox)));
+    for (let i = 0; i < puffs; i++) {
       if (this.items.length > 470) break;
-      const mesh = this.acquire(UNIT_OCTA, fxMat(0x736b5d, 0.34, false));
+      const mesh = this.acquire(UNIT_OCTA, fxMat(0x736b5d, 0.34 * (1 - 0.55 * prox), false));
       mesh.position.copy(pos).add(new THREE.Vector3((Math.random() - 0.5) * radius * 0.6, 0.4 + Math.random() * 1.2, (Math.random() - 0.5) * radius * 0.6));
-      mesh.scale.setScalar(radius * (0.16 + Math.random() * 0.2));
+      if (prox > 0) keepAway(mesh.position, 1.4);
+      mesh.scale.setScalar(radius * (0.16 + Math.random() * 0.2) * visual);
       this.add(mesh, 0.7 + Math.random() * 0.6, {
         vel: new THREE.Vector3((Math.random() - 0.5) * 0.8, 0.7 + Math.random(), (Math.random() - 0.5) * 0.8),
         scaleTo: mesh.scale.x * 1.5, fade: true, kind: 'smoke',
