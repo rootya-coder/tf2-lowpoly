@@ -24,6 +24,8 @@ const HEALTH_PICKUP_AMOUNT = { small: 25, medium: 50, large: 100 };
 // 20% / 50% / 100% of max metal (40 / 100 / 200) when picked up by an Engineer.
 const METAL_MAX = 200;
 const AMMO_PICKUP_METAL = { small: 40, medium: 100, large: 200 };
+// An Engineer credited with a kill immediately salvages 100 metal for the team.
+const KILL_METAL_REWARD = 100;
 const SPAWN_SAFE_TIME = 1.0;
 const CHAT_MAX_LENGTH = 160;
 const BOT_ORDER_MS = 60000;
@@ -2885,6 +2887,22 @@ export class Match {
     return { id: actor.id, name: actor.name, cls: actor.cls, team: actor.team };
   }
 
+  // Engineer kill reward: +100 metal right away when the Engineer is credited
+  // with a kill (any weapon, wrench or own sentry), clamped to the 200 cap.
+  // Called exactly once per kill on the side that owns the killer: offline /
+  // host authority in onDeath, and on the killer's own client when a remote
+  // death broadcast arrives (handleRemoteDeathFx).
+  awardEngineerKillMetal(actor) {
+    if (!actor || actor.cls !== 'engineer') return 0;
+    const before = Math.max(0, Math.min(METAL_MAX, Number(actor.metal) || 0));
+    const gained = Math.max(0, Math.min(KILL_METAL_REWARD, METAL_MAX - before));
+    actor.metal = before + gained;
+    if (gained > 0 && actor === this.local) {
+      this.emit('notice', { text: `Убийство: +${gained} металла`, tone: 'neutral' });
+    }
+    return gained;
+  }
+
   /**
    * Convert optional damage flags into a network-safe plain object.
    * Vectors are flattened to {x,y,z}; no live actor objects are serialized.
@@ -3000,9 +3018,15 @@ export class Match {
     const killer = attackerInfo?.id ? this.getActor(attackerInfo.id) : null;
     const killerIsHostOwned = killer && (killer.isLocal || (killer.isBot && this.authority));
     if (!this.isOnline) {
-      if (killer && killer !== target) killer.stats.kills = (killer.stats.kills || 0) + 1;
+      if (killer && killer !== target) {
+        killer.stats.kills = (killer.stats.kills || 0) + 1;
+        this.awardEngineerKillMetal(killer);
+      }
     } else if (this.isAuthority()) {
-      if (killer && killer !== target && killerIsHostOwned) killer.stats.kills = (killer.stats.kills || 0) + 1;
+      if (killer && killer !== target && killerIsHostOwned) {
+        killer.stats.kills = (killer.stats.kills || 0) + 1;
+        this.awardEngineerKillMetal(killer);
+      }
     }
     // Remote clients do not award kills for other players locally; the client
     // who made the kill does so when it receives the death broadcast.
@@ -3050,6 +3074,7 @@ export class Match {
       // local player or its bots; remote players keep their own score.
       if (killer && victim && killer !== victim && (killer.isLocal || killer.isBot)) {
         killer.stats.kills = (killer.stats.kills || 0) + 1;
+        this.awardEngineerKillMetal(killer);
       }
       if (victim && victim.isRemote) {
         victim.alive = false;
@@ -3069,6 +3094,7 @@ export class Match {
       }
       if (fx.killerId === this.selfId && fx.victimId !== this.selfId) {
         this.local.stats.kills = (this.local.stats.kills || 0) + 1;
+        this.awardEngineerKillMetal(this.local);
       }
     }
     const killEvent = this.registerKillEvent(fx.killerId || null, fx.victimId || null);
